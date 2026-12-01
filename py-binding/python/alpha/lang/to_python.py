@@ -108,6 +108,9 @@ class AlphaTransformer(Transformer):
   def neg(self, minus, item):
     return f"-{item}"
 
+  def pos(self, plus, item):
+    return f"+{item}"
+
   def func_call(self, name, args=""):
     # Unwrap ctx('...') if present, because function names shouldn't be wrapped
     if name.startswith("ctx('") and name.endswith("')"):

@@ -24,6 +24,7 @@ start: expression
 ?power: atom (POWER atom)*
 
 ?atom: MINUS atom -> neg
+     | PLUS atom -> pos
      | func_call
      | NUMBER
      | SELF
@@ -47,7 +48,7 @@ STAR: "*"
 DIV: "/"
 POWER: "^"
 ASSIGN: "="
-NUMBER: /\d+(\.\d*)?|\.\d+/
+NUMBER: /(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/
 NAME: /[a-zA-Z_]\w*/
 
 %import common.WS
