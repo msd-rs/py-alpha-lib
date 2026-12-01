@@ -1,5 +1,9 @@
 # ChangeLog
 
+## [0.5.4] - 2026-12-01
+
+- Improve `factor.lang` number syntax
+
 ## [0.5.3] - 2026-11-26
 
 - Fix double adjustment when transfer_shares
