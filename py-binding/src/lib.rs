@@ -7,6 +7,7 @@ use alpha_algo::Context;
 use pyo3::prelude::*;
 
 mod factor;
+mod mem_pool;
 mod sim;
 
 thread_local! {
@@ -218,6 +219,7 @@ fn _algo(m: &Bound<'_, PyModule>) -> PyResult<()> {
   m.add_function(wrap_pyfunction!(reset_ctx, m)?)?;
   register_functions(m)?;
   factor::register_factor(m)?;
+  mem_pool::register_mem_pool(m)?;
   sim::register_sim(m)?;
   Ok(())
 }
