@@ -1,5 +1,9 @@
 # ChangeLog
 
+## [0.5.5] - 2026-12-02
+
+- Add a controlled memory pool that can be use improve large factors compute performance, eg, 5000(symbols)x2000(bars)x20(factors)
+
 ## [0.5.4] - 2026-12-01
 
 - Improve `factor.lang` number syntax
