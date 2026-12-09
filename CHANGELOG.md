@@ -1,5 +1,9 @@
 # ChangeLog
 
+## [0.5.7] - 2026-12-09
+
+- Improve some realism of simulate trading
+
 ## [0.5.6] - 2026-12-09
 
 - Add match method 'next_vwap'  and remove 'close', set 'next_vwap' as default
