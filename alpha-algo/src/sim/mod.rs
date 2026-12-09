@@ -17,6 +17,7 @@ pub use portfolio::PortfolioEngine;
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::sim::config::compute_exec_price;
 
   #[test]
   fn test_sim_accounts_basic_buy_sell_and_unrounded_prices() {
@@ -37,6 +38,12 @@ mod tests {
       transfer_shares: None,
       right_shares: None,
       right_price: None,
+      volume: None,
+      amount: None,
+      volatility: None,
+      limit_up_price: None,
+      limit_down_price: None,
+      price_tick: None,
     };
     let mut cfg = SimConfig::default();
     cfg.initial_cash = 1500.0;
@@ -109,6 +116,12 @@ mod tests {
       transfer_shares: Some(&trans),
       right_shares: Some(&rs),
       right_price: Some(&rp),
+      volume: None,
+      amount: None,
+      volatility: None,
+      limit_up_price: None,
+      limit_down_price: None,
+      price_tick: None,
     };
     let mut cfg = SimConfig::default();
     cfg.initial_cash = 1005.0;
@@ -167,6 +180,12 @@ mod tests {
       transfer_shares: None,
       right_shares: None,
       right_price: None,
+      volume: None,
+      amount: None,
+      volatility: None,
+      limit_up_price: None,
+      limit_down_price: None,
+      price_tick: None,
     };
     let mut cfg = SimConfig::default();
     cfg.initial_cash = 10_000.0;
@@ -220,6 +239,12 @@ mod tests {
       transfer_shares: None,
       right_shares: None,
       right_price: None,
+      volume: None,
+      amount: None,
+      volatility: None,
+      limit_up_price: None,
+      limit_down_price: None,
+      price_tick: None,
     };
     let mut cfg = SimConfig::default();
     cfg.initial_cash = 10_500.0;
@@ -424,6 +449,12 @@ mod tests {
       transfer_shares: Some(&trans),
       right_shares: Some(&rs),
       right_price: Some(&rp),
+      volume: None,
+      amount: None,
+      volatility: None,
+      limit_up_price: None,
+      limit_down_price: None,
+      price_tick: None,
     };
     let mut cfg = SimConfig::default();
     cfg.initial_cash = 20_000.0;
@@ -445,6 +476,7 @@ mod tests {
           Some(&rp),
           Some(&raw_prices),
           Some(&fw_prices),
+          Some(&ts),
         )
         .unwrap();
       if t == 2 || t == 3 {
@@ -488,5 +520,147 @@ mod tests {
     )
     .unwrap();
     assert!((snap.adj_cost_price[0] - batch.states[0].adj_cost_price).abs() < 1e-12);
+  }
+
+  #[test]
+  fn test_realism_fee_participation_impact_tick_clamp_divtax_rights() {
+    // 1) FeeRule transaction_fee proportional (1 bp buy, 2 bp sell)
+    let sched = FeeSchedule::new(vec![FeeRule {
+      transaction_fee_buy: 0.0001,
+      transaction_fee_sell: 0.0002,
+      ..Default::default()
+    }]);
+    assert!((sched.get(0).buy_fee(10_000.0) - 1.0).abs() < 1e-12);
+    assert!((sched.get(0).sell_fee(10_000.0) - 2.0).abs() < 1e-12);
+
+    // 2) Participation cap + sqrt impact + tick rounding + limit clamp
+    // impact delta = 0.1 * 0.04 * sqrt(10_000 / 100_000) = 0.0012649 -> 10.0 * 1.0012649 = 10.012649
+    // rounded up to tick=0.01 -> 10.02? Wait: ((10.012649/0.01) - 1e-9).ceil() * 0.01 = 10.02
+    let p_tick = compute_exec_price(
+      10.0,
+      true,
+      0.0,
+      0.1,
+      10_000.0,
+      Some(100_000.0),
+      0.04,
+      Some(0.01),
+      true,
+      Some(10.05),
+      Some(9.05),
+    );
+    assert!((p_tick - 10.02).abs() < 1e-12);
+
+    // Clamping to limit_up_price
+    let p_clamp = compute_exec_price(
+      10.04,
+      true,
+      0.005,
+      0.0,
+      10_040.0,
+      None,
+      0.02,
+      Some(0.01),
+      true,
+      Some(10.05),
+      Some(9.05),
+    );
+    assert!((p_clamp - 10.05).abs() < 1e-12);
+
+    // 3) Full sim_accounts run with FIFO dividend tax (20% <=30d, 10% 31-365d, 0% >365d) + partial fill
+    let day = 86_400i64;
+    let base_ts = 1_700_000_000i64;
+    // Bar 0: signal; Bar 1: buy 1000 (vol cap 2000*0.5); Bar 2: div 1.0 + sell 200 (15d -> 20% = 40);
+    // Bar 3: sell 300 (60d -> 10% = 30); Bar 4: sell 500 (390d -> 0% = 0). Total tax = 70.
+    let ts = [
+      base_ts,
+      base_ts + 10 * day,
+      base_ts + 25 * day,
+      base_ts + 70 * day,
+      base_ts + 400 * day,
+    ];
+    let price = [10.0; 5];
+    let vol = [10_000.0, 2_000.0, 10_000.0, 10_000.0, 10_000.0]; // bar1 vol=2000 -> cap=1000 under vwap*0.5
+    let amt = [100_000.0, 20_000.0, 100_000.0, 100_000.0, 100_000.0];
+    let div = [0.0, 0.0, 1.0, 0.0, 0.0];
+    let trans = [0.0; 5];
+    let buy_sig = [0.5, 0.0, 0.0, 0.0, 0.0]; // bar0 signal -> wants ~5000 shares @ 10 on bar 1, capped at 1000
+    let sell_sig = [0.0, 0.2, 0.375, 1.0, 0.0]; // bar1 sig -> sell 20% (200) on bar2; bar2 sig -> sell 37.5% of 800 (300) on bar3; bar3 sig -> sell remaining 500 on bar4
+
+    let mut cfg2 = SimConfig::default();
+    cfg2.initial_cash = 100_000.0;
+    cfg2.exec_mode = ExecMode::NextVwap;
+    cfg2.max_participation = Some(0.5);
+    cfg2.dividend_tax = true;
+
+    let market = MarketSlices {
+      groups: 1,
+      bars: 5,
+      ts: &ts,
+      price: &price,
+      deal_price: &price,
+      fw_price: None,
+      limited: None,
+      dividend: Some(&div),
+      transfer_shares: Some(&trans),
+      right_shares: None,
+      right_price: None,
+      volume: Some(&vol),
+      amount: Some(&amt),
+      volatility: None,
+      limit_up_price: None,
+      limit_down_price: None,
+      price_tick: None,
+    };
+    let mut oa = vec![0.0; 5];
+    let mut oror = vec![0.0; 5];
+    let mut orh = vec![0.0; 5];
+    let mut oact = vec![0; 5];
+    let mut osh = vec![0.0; 5];
+    let (_tr, snap) = sim_accounts(
+      &market, &cfg2, &buy_sig, &sell_sig, &mut oa, &mut oror, &mut orh, &mut oact, &mut osh,
+    )
+    .unwrap();
+    // Bar 1 capped to 1000 shares (partial fill)
+    assert_eq!(osh[1], 1000.0);
+    assert_eq!(snap.partial_fill_count[0], 1);
+    assert!(snap.clipped_order_value[0] > 30_000.0);
+    // Sell 200 @ 15d (20% = 40) + Sell 300 @ 60d (10% = 30) + Sell 500 @ 390d (0% = 0) => tax = 70
+    assert!((snap.dividend_tax_paid[0] - 70.0).abs() < 1e-6);
+
+    // 4) PortfolioEngine: forfeited rights diagnostics + rebalance_use_signal_price
+    let mask = vec![true; 1];
+    let rs = [0.0, 0.0, 0.5, 0.0, 0.0];
+    let mut pe = PortfolioEngine::new(
+      1, 5, 10_000.0, 100, 0.0, 0.0, FeeSchedule::default(), mask, None, None, Some(&rs),
+    )
+    .unwrap();
+    pe.set_realism_config(ExecMode::NextVwap, None, 0.15, 0.0, false, true, true, None)
+      .unwrap();
+    let tw = [1.0];
+    let dp_buy = [10.0];
+    let mp_buy = [10.0];
+    let mut p_act = vec![0i32; 5];
+    let mut p_sh = vec![0.0; 5];
+    let mut p_cash = vec![0.0; 5];
+    let mut p_asset = vec![0.0; 5];
+    let mut p_ror = vec![0.0; 5];
+    // Spend all 10_000 -> 1000 shares, cash = 0
+    pe.rebalance_step_realism(
+      1, 10 * day, &tw, &dp_buy, &mp_buy, Some(&mp_buy), None, None, None, None, None,
+      None, None, None, None, None,
+      &mut p_act, &mut p_sh, &mut p_cash, &mut p_asset, &mut p_ror,
+    )
+    .unwrap();
+    assert_eq!(pe.shares[0], 1000.0);
+    assert!(pe.cash < 1.0);
+    // Bar 2: paid rights (r_share=0.5, r_price=8.0, raw_close=12.0) -> needs 4000 cash, has 0 -> forfeited!
+    let rp_all = [0.0, 0.0, 8.0, 0.0, 0.0];
+    let raw_all = [10.0, 10.0, 12.0, 12.0, 12.0];
+    pe.apply_corporate_actions_with_ts(2, 25 * day, None, None, Some(&rs), Some(&rp_all), Some(&raw_all), None);
+    assert_eq!(pe.forfeited_rights_events, 1);
+    assert!((pe.forfeited_rights_shares - 500.0).abs() < 1e-9);
+    let expected_ex = (10.0 + 0.5 * 8.0) / 1.5;
+    assert!((pe.forfeited_rights_loss - 500.0 * (expected_ex - 8.0)).abs() < 1e-6);
   }
 }

@@ -1,12 +1,14 @@
 // Copyright 2026 MSD-RS Project LiJia
 // SPDX-License-Identifier: BSD-2-Clause
 
+use std::collections::VecDeque;
+
 use rayon::prelude::*;
 
 use crate::algo::Error;
 use crate::sim::config::{
-  ACTION_BUY, ACTION_BUY_NO_CASH, ACTION_KEEP, ACTION_SELL, ACTION_SELL_NO_HOLD, FeeRule,
-  RiskConfig, SimConfig,
+  ACTION_BUY, ACTION_BUY_NO_CASH, ACTION_KEEP, ACTION_SELL, ACTION_SELL_NO_HOLD, ExecMode,
+  FeeRule, RiskConfig, SimConfig, compute_exec_price,
 };
 use crate::sim::market::MarketSlices;
 
@@ -147,6 +149,84 @@ impl TradeEvents {
   }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TaxLot {
+  pub entry_ts: i64,
+  pub entry_bar: usize,
+  pub shares: f64,
+  pub pending_div_per_share: f64,
+}
+
+#[inline]
+pub(crate) fn apply_corp_to_lots(
+  lots: &mut VecDeque<TaxLot>,
+  div: f64,
+  trans: f64,
+  actual_r: f64,
+  ts_val: i64,
+  t: usize,
+) {
+  if div > 0.0 && !div.is_nan() {
+    for lot in lots.iter_mut() {
+      lot.pending_div_per_share += div;
+    }
+  }
+  if trans > 0.0 && !trans.is_nan() {
+    let factor = 1.0 + trans;
+    for lot in lots.iter_mut() {
+      lot.shares *= factor;
+      lot.pending_div_per_share /= factor;
+    }
+  }
+  if actual_r > 0.0 {
+    lots.push_back(TaxLot {
+      entry_ts: ts_val,
+      entry_bar: t,
+      shares: actual_r,
+      pending_div_per_share: 0.0,
+    });
+  }
+}
+
+#[inline]
+pub(crate) fn consume_lots_for_sell(
+  lots: &mut VecDeque<TaxLot>,
+  sell_shares: f64,
+  sell_ts: i64,
+  sell_bar: usize,
+  dividend_tax: bool,
+) -> f64 {
+  let mut rem = sell_shares;
+  let mut div_tax = 0.0;
+  while rem > 1e-9 {
+    let Some(front) = lots.front_mut() else {
+      break;
+    };
+    let take = rem.min(front.shares);
+    if dividend_tax && front.pending_div_per_share > 0.0 {
+      let held_days = if sell_ts >= 100_000_000 && front.entry_ts >= 100_000_000 {
+        ((sell_ts - front.entry_ts).max(0) as f64) / 86400.0
+      } else {
+        (sell_bar.saturating_sub(front.entry_bar) as f64) * (365.0 / 252.0)
+      };
+      let rate = if held_days <= 30.0 {
+        0.20
+      } else if held_days <= 365.0 {
+        0.10
+      } else {
+        0.0
+      };
+      div_tax += take * front.pending_div_per_share * rate;
+    }
+    front.shares -= take;
+    rem -= take;
+    if front.shares <= 1e-9 {
+      lots.pop_front();
+    }
+  }
+  div_tax
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AccountSnapshot {
   pub cash: Vec<f64>,
@@ -158,6 +238,12 @@ pub struct AccountSnapshot {
   pub per_assets: Vec<f64>,
   pub deducted: Vec<f64>,
   pub holding_bars: Vec<i32>,
+  pub dividend_tax_paid: Vec<f64>,
+  pub partial_fill_count: Vec<u64>,
+  pub clipped_order_value: Vec<f64>,
+  pub forfeited_rights_events: Vec<u64>,
+  pub forfeited_rights_shares: Vec<f64>,
+  pub forfeited_rights_loss: Vec<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +259,13 @@ pub struct AccountState {
   pub holding_bars: i32,
   pub peak_price: f64,
   pub pending_risk_sell: bool,
+  pub lots: VecDeque<TaxLot>,
+  pub dividend_tax_paid: f64,
+  pub partial_fill_count: u64,
+  pub clipped_order_value: f64,
+  pub forfeited_rights_events: u64,
+  pub forfeited_rights_shares: f64,
+  pub forfeited_rights_loss: f64,
 }
 
 impl AccountState {
@@ -189,6 +282,13 @@ impl AccountState {
       holding_bars: 0,
       peak_price: 0.0,
       pending_risk_sell: false,
+      lots: VecDeque::new(),
+      dividend_tax_paid: 0.0,
+      partial_fill_count: 0,
+      clipped_order_value: 0.0,
+      forfeited_rights_events: 0,
+      forfeited_rights_shares: 0.0,
+      forfeited_rights_loss: 0.0,
     }
   }
 
@@ -225,6 +325,7 @@ impl AccountState {
   }
 
   #[inline]
+  #[allow(clippy::too_many_arguments)]
   pub fn apply_corporate_actions(
     &mut self,
     div: f64,
@@ -232,6 +333,8 @@ impl AccountState {
     r_share: f64,
     r_price: f64,
     adj_info: Option<(f64, f64, f64)>,
+    ts_val: i64,
+    t: usize,
   ) {
     if self.shares <= 0.0 {
       return;
@@ -249,6 +352,7 @@ impl AccountState {
         self.raw_cost_price *= ratio;
       }
     }
+    let mut actual_paid_r = 0.0;
     if r_share > 0.0 && !r_share.is_nan() {
       let max_r = self.shares * r_share;
       let (actual_r, right_cost) = if r_price > 0.0 && !r_price.is_nan() {
@@ -260,11 +364,26 @@ impl AccountState {
         let actual = max_r.min(affordable);
         let cost = actual * r_price;
         self.cash -= cost;
+        if actual + 1e-9 < max_r {
+          let forfeited = (max_r - actual).max(0.0);
+          let ref_p = self.effective_mark_price();
+          let ex_p = if ref_p > 0.0 {
+            let d = if div > 0.0 && !div.is_nan() { div } else { 0.0 };
+            let tr = if trans > 0.0 && !trans.is_nan() { trans } else { 0.0 };
+            (ref_p - d + r_share * r_price) / (1.0 + tr + r_share)
+          } else {
+            r_price
+          };
+          self.forfeited_rights_events += 1;
+          self.forfeited_rights_shares += forfeited;
+          self.forfeited_rights_loss += forfeited * (ex_p - r_price).max(0.0);
+        }
         (actual, cost)
       } else {
         (max_r, 0.0)
       };
       if actual_r > 0.0 {
+        actual_paid_r = actual_r;
         let old_shares = self.shares;
         let old_cost = old_shares * self.raw_cost_price;
         self.shares += actual_r;
@@ -285,23 +404,67 @@ impl AccountState {
         }
       }
     }
+    apply_corp_to_lots(&mut self.lots, div, trans, actual_paid_r, ts_val, t);
   }
 
   #[inline]
+  #[allow(clippy::too_many_arguments)]
   pub fn do_buy(
     &mut self,
     pct: f64,
     deal_p: f64,
     raw_p: f64,
     fw_p: Option<f64>,
-    unit: u64,
-    slippage: f64,
+    ts_val: i64,
+    t: usize,
+    cfg: &SimConfig,
     fee_rule: &FeeRule,
+    daily_vol: Option<f64>,
+    eff_daily_amt: Option<f64>,
+    vol_sigma: f64,
+    tick: Option<f64>,
+    lim_up: Option<f64>,
+    lim_dn: Option<f64>,
   ) -> (i32, f64, f64, f64) {
     if !is_valid_price(deal_p) || self.cash <= 0.0 {
       return (ACTION_BUY_NO_CASH, 0.0, 0.0, 0.0);
     }
-    let exec_price = deal_p * (1.0 + slippage);
+    let unit = cfg.unit.max(1);
+    let u = unit as f64;
+    let mode_scale = if cfg.exec_mode == ExecMode::NextOpen {
+      cfg.open_participation_factor
+    } else {
+      1.0
+    };
+    let cap_shares_opt = cfg
+      .max_participation
+      .zip(daily_vol)
+      .filter(|(c, v)| *c > 0.0 && c.is_finite() && *v > 0.0 && v.is_finite())
+      .map(|(c, v)| {
+        let raw_cap = (v * c * mode_scale).floor() as u64;
+        (raw_cap - (raw_cap % unit)) as f64
+      });
+
+    let est_base = deal_p * (1.0 + cfg.slippage);
+    let mut est_sh = from_cash(self.cash * pct, est_base, unit);
+    if let Some(cs) = cap_shares_opt {
+      est_sh = est_sh.min(cs);
+    }
+    let est_notional = est_sh * deal_p;
+
+    let exec_price = compute_exec_price(
+      deal_p,
+      true,
+      cfg.slippage,
+      cfg.impact_coeff,
+      est_notional,
+      eff_daily_amt,
+      vol_sigma,
+      tick,
+      cfg.clamp_exec_price,
+      lim_up,
+      lim_dn,
+    );
     if !is_valid_price(exec_price) {
       return (ACTION_BUY_NO_CASH, 0.0, 0.0, 0.0);
     }
@@ -311,7 +474,6 @@ impl AccountState {
     if buy_shares * exec_price + fee > self.cash {
       buy_shares = from_cash((self.cash - fee).max(0.0), exec_price, unit);
       fee = fee_rule.buy_fee(buy_shares * exec_price);
-      let u = unit.max(1) as f64;
       while buy_shares > 0.0 && buy_shares * exec_price + fee > self.cash {
         buy_shares = (buy_shares - u).max(0.0);
         fee = fee_rule.buy_fee(buy_shares * exec_price);
@@ -320,6 +482,18 @@ impl AccountState {
 
     if buy_shares <= 0.0 {
       return (ACTION_BUY_NO_CASH, 0.0, 0.0, 0.0);
+    }
+
+    if let Some(cs) = cap_shares_opt {
+      if buy_shares > cs {
+        self.partial_fill_count += 1;
+        self.clipped_order_value += (buy_shares - cs) * exec_price;
+        buy_shares = cs;
+        fee = fee_rule.buy_fee(buy_shares * exec_price);
+        if buy_shares <= 0.0 {
+          return (ACTION_KEEP, 0.0, 0.0, 0.0);
+        }
+      }
     }
 
     let buy_adj_cost = match fw_p {
@@ -337,6 +511,12 @@ impl AccountState {
     self.adj_cost_price = total_adj_basis / new_shares;
     self.raw_mark_price = exec_price;
     self.deducted += fee;
+    self.lots.push_back(TaxLot {
+      entry_ts: ts_val,
+      entry_bar: t,
+      shares: buy_shares,
+      pending_div_per_share: 0.0,
+    });
     if self.per_assets == 0.0 {
       self.per_assets = self.asset();
     }
@@ -344,28 +524,86 @@ impl AccountState {
   }
 
   #[inline]
+  #[allow(clippy::too_many_arguments)]
   pub fn do_sell(
     &mut self,
     pct: f64,
     deal_p: f64,
-    slippage: f64,
+    ts_val: i64,
+    t: usize,
+    cfg: &SimConfig,
     fee_rule: &FeeRule,
+    daily_vol: Option<f64>,
+    eff_daily_amt: Option<f64>,
+    vol_sigma: f64,
+    tick: Option<f64>,
+    lim_up: Option<f64>,
+    lim_dn: Option<f64>,
   ) -> (i32, f64, f64, f64) {
     if !is_valid_price(deal_p) || self.shares <= 0.0 || pct <= 0.0 {
       return (ACTION_SELL_NO_HOLD, 0.0, 0.0, 0.0);
     }
-    let exec_price = deal_p * (1.0 - slippage);
-    if !is_valid_price(exec_price) {
-      return (ACTION_SELL_NO_HOLD, 0.0, 0.0, 0.0);
-    }
-    let sell_shares = (self.shares * pct).min(self.shares);
-    if sell_shares <= 0.0 {
+    let desired_shares = (self.shares * pct).min(self.shares);
+    if desired_shares <= 0.0 {
       return (ACTION_SELL_NO_HOLD, 0.0, 0.0, 0.0);
     }
 
+    let unit = cfg.unit.max(1);
+    let mode_scale = if cfg.exec_mode == ExecMode::NextOpen {
+      cfg.open_participation_factor
+    } else {
+      1.0
+    };
+    let cap_shares_opt = cfg
+      .max_participation
+      .zip(daily_vol)
+      .filter(|(c, v)| *c > 0.0 && c.is_finite() && *v > 0.0 && v.is_finite())
+      .map(|(c, v)| {
+        let mut cs = (v * c * mode_scale).floor();
+        if cs < self.shares && cs >= unit as f64 {
+          let raw_c = cs as u64;
+          cs = (raw_c - (raw_c % unit)) as f64;
+        }
+        cs
+      });
+
+    let sell_shares = match cap_shares_opt {
+      Some(cs) => desired_shares.min(cs),
+      None => desired_shares,
+    };
+    let est_notional = sell_shares * deal_p;
+
+    let exec_price = compute_exec_price(
+      deal_p,
+      false,
+      cfg.slippage,
+      cfg.impact_coeff,
+      est_notional,
+      eff_daily_amt,
+      vol_sigma,
+      tick,
+      cfg.clamp_exec_price,
+      lim_up,
+      lim_dn,
+    );
+    if !is_valid_price(exec_price) {
+      return (ACTION_SELL_NO_HOLD, 0.0, 0.0, 0.0);
+    }
+
+    if desired_shares > sell_shares {
+      self.partial_fill_count += 1;
+      self.clipped_order_value += (desired_shares - sell_shares) * exec_price;
+    }
+    if sell_shares <= 0.0 {
+      return (ACTION_KEEP, 0.0, 0.0, 0.0);
+    }
+
+    let div_tax = consume_lots_for_sell(&mut self.lots, sell_shares, ts_val, t, cfg.dividend_tax);
     let val = sell_shares * exec_price;
     let fee = fee_rule.sell_fee(val);
-    self.cash += val - fee;
+    let total_fee = fee + div_tax;
+    self.cash += val - total_fee;
+    self.dividend_tax_paid += div_tax;
     let rem_shares = self.shares - sell_shares;
     if rem_shares <= 0.0 {
       self.shares = 0.0;
@@ -374,14 +612,15 @@ impl AccountState {
       self.adj_cost_price = 0.0;
       self.dividends = 0.0;
       self.per_assets = 0.0;
+      self.lots.clear();
     } else {
       let ratio = rem_shares / self.shares;
       self.dividends *= ratio;
       self.shares = rem_shares;
       self.raw_mark_price = exec_price;
     }
-    self.deducted += fee;
-    (ACTION_SELL, sell_shares, exec_price, fee)
+    self.deducted += total_fee;
+    (ACTION_SELL, sell_shares, exec_price, total_fee)
   }
 
   #[inline]
@@ -441,6 +680,12 @@ impl AccountState {
     allow_trade: bool,
     cfg: &SimConfig,
     base_asset: f64,
+    daily_vol: Option<f64>,
+    eff_daily_amt: Option<f64>,
+    vol_sigma: f64,
+    tick: Option<f64>,
+    lim_up: Option<f64>,
+    lim_dn: Option<f64>,
     out_assets: &mut [f64],
     out_ror: &mut [f64],
     out_ror_hold: &mut [f64],
@@ -450,7 +695,7 @@ impl AccountState {
   ) {
     // 1. Corporate actions at bar start if holding shares (unless already pre-applied)
     if apply_corp {
-      self.apply_corporate_actions(div, trans, r_share, r_price, adj_info);
+      self.apply_corporate_actions(div, trans, r_share, r_price, adj_info, ts_val, t);
     }
 
     let has_risk = cfg.risk.stop_loss.is_some()
@@ -473,7 +718,20 @@ impl AccountState {
     let mut last_shares = 0.0;
 
     if can_sell && can_buy {
-      let (act_s, sh_s, ep_s, fee_s) = self.do_sell(eff_sell_p, deal_p, cfg.slippage, fee_rule);
+      let (act_s, sh_s, ep_s, fee_s) = self.do_sell(
+        eff_sell_p,
+        deal_p,
+        ts_val,
+        t,
+        cfg,
+        fee_rule,
+        daily_vol,
+        eff_daily_amt,
+        vol_sigma,
+        tick,
+        lim_up,
+        lim_dn,
+      );
       if act_s == ACTION_SELL {
         trades.push(
           g,
@@ -488,8 +746,22 @@ impl AccountState {
           self.raw_cost_price,
         );
       }
-      let (act_b, sh_b, ep_b, fee_b) =
-        self.do_buy(buy_p, deal_p, raw_p, fw_p, cfg.unit, cfg.slippage, fee_rule);
+      let (act_b, sh_b, ep_b, fee_b) = self.do_buy(
+        buy_p,
+        deal_p,
+        raw_p,
+        fw_p,
+        ts_val,
+        t,
+        cfg,
+        fee_rule,
+        daily_vol,
+        eff_daily_amt,
+        vol_sigma,
+        tick,
+        lim_up,
+        lim_dn,
+      );
       if act_b == ACTION_BUY {
         trades.push(
           g,
@@ -507,7 +779,20 @@ impl AccountState {
       last_action = act_b;
       last_shares = sh_b;
     } else if can_sell {
-      let (act_s, sh_s, ep_s, fee_s) = self.do_sell(eff_sell_p, deal_p, cfg.slippage, fee_rule);
+      let (act_s, sh_s, ep_s, fee_s) = self.do_sell(
+        eff_sell_p,
+        deal_p,
+        ts_val,
+        t,
+        cfg,
+        fee_rule,
+        daily_vol,
+        eff_daily_amt,
+        vol_sigma,
+        tick,
+        lim_up,
+        lim_dn,
+      );
       if act_s == ACTION_SELL {
         trades.push(
           g,
@@ -525,8 +810,22 @@ impl AccountState {
       last_action = act_s;
       last_shares = sh_s;
     } else if can_buy {
-      let (act_b, sh_b, ep_b, fee_b) =
-        self.do_buy(buy_p, deal_p, raw_p, fw_p, cfg.unit, cfg.slippage, fee_rule);
+      let (act_b, sh_b, ep_b, fee_b) = self.do_buy(
+        buy_p,
+        deal_p,
+        raw_p,
+        fw_p,
+        ts_val,
+        t,
+        cfg,
+        fee_rule,
+        daily_vol,
+        eff_daily_amt,
+        vol_sigma,
+        tick,
+        lim_up,
+        lim_dn,
+      );
       if act_b == ACTION_BUY {
         trades.push(
           g,
@@ -639,6 +938,17 @@ pub fn sim_accounts(
       let trans_g = market.transfer_shares.map(|s| &s[off..off + bars]);
       let rs_g = market.right_shares.map(|s| &s[off..off + bars]);
       let rp_g = market.right_price.map(|s| &s[off..off + bars]);
+      let vol_g = market.volume.map(|s| &s[off..off + bars]);
+      let amt_g = market.amount.map(|s| &s[off..off + bars]);
+      let sigma_g = market.volatility.map(|s| &s[off..off + bars]);
+      let lup_g = market.limit_up_price.map(|s| &s[off..off + bars]);
+      let ldn_g = market.limit_down_price.map(|s| &s[off..off + bars]);
+      let tick_g = market.price_tick.map(|s| s[g]);
+      let mode_scale = if cfg.exec_mode == ExecMode::NextOpen {
+        cfg.open_participation_factor
+      } else {
+        1.0
+      };
 
       assets_g.fill(cfg.initial_cash);
       ror_g.fill(0.0);
@@ -666,6 +976,18 @@ pub fn sim_accounts(
         let r_share = rs_g.map_or(0.0, |s| s[t]);
         let r_price = rp_g.map_or(0.0, |s| s[t]);
         let fw_p = fw_g.map(|s| s[t]);
+        let daily_vol = vol_g.map(|s| s[t]);
+        let eff_daily_amt = amt_g
+          .map(|s| s[t])
+          .filter(|a| a.is_finite() && *a > 0.0)
+          .or_else(|| daily_vol.filter(|v| v.is_finite() && *v > 0.0).map(|v| v * deal_g[t]))
+          .map(|a| a * mode_scale);
+        let vol_sigma = sigma_g
+          .map(|s| s[t])
+          .filter(|v| v.is_finite() && *v > 0.0)
+          .unwrap_or(0.02);
+        let lim_up = lup_g.map(|s| s[t]);
+        let lim_dn = ldn_g.map(|s| s[t]);
         let adj_info = if r_share > 0.0 && !r_share.is_nan() && r_price > 0.0 && !r_price.is_nan() {
           fw_g.and_then(|fw| resolve_adj_factors(price_g, fw, 0, t))
         } else {
@@ -691,6 +1013,12 @@ pub fn sim_accounts(
           allow_trade,
           cfg,
           cfg.initial_cash,
+          daily_vol,
+          eff_daily_amt,
+          vol_sigma,
+          tick_g,
+          lim_up,
+          lim_dn,
           assets_g,
           ror_g,
           ror_hold_g,
@@ -715,6 +1043,12 @@ pub fn sim_accounts(
     per_assets: Vec::with_capacity(groups),
     deducted: Vec::with_capacity(groups),
     holding_bars: Vec::with_capacity(groups),
+    dividend_tax_paid: Vec::with_capacity(groups),
+    partial_fill_count: Vec::with_capacity(groups),
+    clipped_order_value: Vec::with_capacity(groups),
+    forfeited_rights_events: Vec::with_capacity(groups),
+    forfeited_rights_shares: Vec::with_capacity(groups),
+    forfeited_rights_loss: Vec::with_capacity(groups),
   };
 
   for (tr, st) in results {
@@ -728,6 +1062,12 @@ pub fn sim_accounts(
     snap.per_assets.push(st.per_assets);
     snap.deducted.push(st.deducted);
     snap.holding_bars.push(st.holding_bars);
+    snap.dividend_tax_paid.push(st.dividend_tax_paid);
+    snap.partial_fill_count.push(st.partial_fill_count);
+    snap.clipped_order_value.push(st.clipped_order_value);
+    snap.forfeited_rights_events.push(st.forfeited_rights_events);
+    snap.forfeited_rights_shares.push(st.forfeited_rights_shares);
+    snap.forfeited_rights_loss.push(st.forfeited_rights_loss);
   }
 
   Ok((all_trades, snap))
@@ -774,6 +1114,7 @@ impl AccountBatch {
     right_price: Option<&[f64]>,
     raw_prices: Option<&[f64]>,
     fw_prices: Option<&[f64]>,
+    ts_all: Option<&[i64]>,
   ) -> Result<(), Error> {
     if t >= self.bars {
       return Err(Error::InvalidParameter(format!(
@@ -796,6 +1137,7 @@ impl AccountBatch {
         let trans = transfer_shares.map_or(0.0, |s| s[idx]);
         let r_share = right_shares.map_or(0.0, |s| s[idx]);
         let r_price = right_price.map_or(0.0, |s| s[idx]);
+        let ts_val = ts_all.map_or(t as i64, |s| s[idx]);
         let adj_info = if r_share > 0.0 && !r_share.is_nan() && r_price > 0.0 && !r_price.is_nan() {
           raw_prices
             .zip(fw_prices)
@@ -803,7 +1145,7 @@ impl AccountBatch {
         } else {
           None
         };
-        state.apply_corporate_actions(div, trans, r_share, r_price, adj_info);
+        state.apply_corporate_actions(div, trans, r_share, r_price, adj_info, ts_val, t);
       }
     }
     self.corp_applied_bar = Some(t);
@@ -847,6 +1189,11 @@ impl AccountBatch {
     let bars = self.bars;
     let apply_corp = self.corp_applied_bar != Some(t);
     self.corp_applied_bar = None;
+    let mode_scale = if self.cfg.exec_mode == ExecMode::NextOpen {
+      self.cfg.open_participation_factor
+    } else {
+      1.0
+    };
 
     for (g, state) in self.states.iter_mut().enumerate() {
       let off = g * bars;
@@ -860,6 +1207,21 @@ impl AccountBatch {
       let trans = market.transfer_shares.map_or(0.0, |s| s[idx]);
       let r_share = market.right_shares.map_or(0.0, |s| s[idx]);
       let r_price = market.right_price.map_or(0.0, |s| s[idx]);
+      let daily_vol = market.volume.map(|s| s[idx]);
+      let eff_daily_amt = market
+        .amount
+        .map(|s| s[idx])
+        .filter(|a| a.is_finite() && *a > 0.0)
+        .or_else(|| daily_vol.filter(|v| v.is_finite() && *v > 0.0).map(|v| v * deal_p))
+        .map(|a| a * mode_scale);
+      let vol_sigma = market
+        .volatility
+        .map(|s| s[idx])
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.02);
+      let tick = market.price_tick.map(|s| s[g]);
+      let lim_up = market.limit_up_price.map(|s| s[idx]);
+      let lim_dn = market.limit_down_price.map(|s| s[idx]);
 
       let (buy_p, sell_p) = if allow_trade {
         let sig_idx = off + sig_t as usize;
@@ -900,6 +1262,12 @@ impl AccountBatch {
         allow_trade,
         &self.cfg,
         self.cfg.initial_cash,
+        daily_vol,
+        eff_daily_amt,
+        vol_sigma,
+        tick,
+        lim_up,
+        lim_dn,
         &mut out_assets[off..off + bars],
         &mut out_ror[off..off + bars],
         &mut out_ror_hold[off..off + bars],
@@ -943,6 +1311,12 @@ impl AccountBatch {
       per_assets: Vec::with_capacity(self.groups),
       deducted: Vec::with_capacity(self.groups),
       holding_bars: Vec::with_capacity(self.groups),
+      dividend_tax_paid: Vec::with_capacity(self.groups),
+      partial_fill_count: Vec::with_capacity(self.groups),
+      clipped_order_value: Vec::with_capacity(self.groups),
+      forfeited_rights_events: Vec::with_capacity(self.groups),
+      forfeited_rights_shares: Vec::with_capacity(self.groups),
+      forfeited_rights_loss: Vec::with_capacity(self.groups),
     };
     for st in &self.states {
       snap.cash.push(st.cash);
@@ -954,6 +1328,12 @@ impl AccountBatch {
       snap.per_assets.push(st.per_assets);
       snap.deducted.push(st.deducted);
       snap.holding_bars.push(st.holding_bars);
+      snap.dividend_tax_paid.push(st.dividend_tax_paid);
+      snap.partial_fill_count.push(st.partial_fill_count);
+      snap.clipped_order_value.push(st.clipped_order_value);
+      snap.forfeited_rights_events.push(st.forfeited_rights_events);
+      snap.forfeited_rights_shares.push(st.forfeited_rights_shares);
+      snap.forfeited_rights_loss.push(st.forfeited_rights_loss);
     }
     snap
   }

@@ -1,9 +1,14 @@
 // Copyright 2026 MSD-RS Project LiJia
 // SPDX-License-Identifier: BSD-2-Clause
 
+use std::collections::VecDeque;
+
 use crate::algo::Error;
-use crate::sim::account::{TradeEvents, resolve_adj_factors, update_adj_cost_for_paid_rights};
-use crate::sim::config::{ACTION_BUY, ACTION_SELL, FeeSchedule};
+use crate::sim::account::{
+  TaxLot, TradeEvents, apply_corp_to_lots, consume_lots_for_sell, resolve_adj_factors,
+  update_adj_cost_for_paid_rights,
+};
+use crate::sim::config::{ACTION_BUY, ACTION_SELL, ExecMode, FeeSchedule, compute_exec_price};
 
 #[inline]
 fn is_valid_price(p: f64) -> bool {
@@ -41,6 +46,21 @@ pub struct PortfolioEngine {
   /// Pre-indexed corporate action group indices per bar for O(1) sparse updates
   corp_groups_by_bar: Vec<Vec<usize>>,
   pub trades: TradeEvents,
+  pub exec_mode: ExecMode,
+  pub max_participation: Option<f64>,
+  pub open_participation_factor: f64,
+  pub impact_coeff: f64,
+  pub clamp_exec_price: bool,
+  pub dividend_tax: bool,
+  pub rebalance_use_signal_price: bool,
+  pub price_tick: Option<Vec<f64>>,
+  pub lots: Vec<VecDeque<TaxLot>>,
+  pub dividend_tax_paid: f64,
+  pub partial_fill_count: u64,
+  pub clipped_order_value: f64,
+  pub forfeited_rights_events: u64,
+  pub forfeited_rights_shares: f64,
+  pub forfeited_rights_loss: f64,
 }
 
 impl PortfolioEngine {
@@ -107,7 +127,50 @@ impl PortfolioEngine {
       entry_bars: vec![-1; groups],
       corp_groups_by_bar,
       trades: TradeEvents::default(),
+      exec_mode: ExecMode::NextVwap,
+      max_participation: None,
+      open_participation_factor: 0.15,
+      impact_coeff: 0.0,
+      clamp_exec_price: false,
+      dividend_tax: false,
+      rebalance_use_signal_price: false,
+      price_tick: None,
+      lots: vec![VecDeque::new(); groups],
+      dividend_tax_paid: 0.0,
+      partial_fill_count: 0,
+      clipped_order_value: 0.0,
+      forfeited_rights_events: 0,
+      forfeited_rights_shares: 0.0,
+      forfeited_rights_loss: 0.0,
     })
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub fn set_realism_config(
+    &mut self,
+    exec_mode: ExecMode,
+    max_participation: Option<f64>,
+    open_participation_factor: f64,
+    impact_coeff: f64,
+    clamp_exec_price: bool,
+    dividend_tax: bool,
+    rebalance_use_signal_price: bool,
+    price_tick: Option<Vec<f64>>,
+  ) -> Result<(), Error> {
+    if let Some(ref pt) = price_tick {
+      if pt.len() != self.groups {
+        return Err(Error::LengthMismatch(pt.len(), self.groups));
+      }
+    }
+    self.exec_mode = exec_mode;
+    self.max_participation = max_participation;
+    self.open_participation_factor = open_participation_factor;
+    self.impact_coeff = impact_coeff;
+    self.clamp_exec_price = clamp_exec_price;
+    self.dividend_tax = dividend_tax;
+    self.rebalance_use_signal_price = rebalance_use_signal_price;
+    self.price_tick = price_tick;
+    Ok(())
   }
 
   #[inline]
@@ -187,9 +250,35 @@ impl PortfolioEngine {
   }
 
   /// Apply corporate actions ONLY on groups that actually have corporate action events on bar `t`
+  #[allow(clippy::too_many_arguments)]
   pub fn apply_corporate_actions(
     &mut self,
     t: usize,
+    dividend: Option<&[f64]>,
+    transfer_shares: Option<&[f64]>,
+    right_shares: Option<&[f64]>,
+    right_price: Option<&[f64]>,
+    raw_prices: Option<&[f64]>,
+    fw_prices: Option<&[f64]>,
+  ) {
+    self.apply_corporate_actions_with_ts(
+      t,
+      t as i64,
+      dividend,
+      transfer_shares,
+      right_shares,
+      right_price,
+      raw_prices,
+      fw_prices,
+    );
+  }
+
+  /// Apply corporate actions on bar `t` with explicit timestamp `ts_val` for FIFO dividend tax tracking.
+  #[allow(clippy::too_many_arguments)]
+  pub fn apply_corporate_actions_with_ts(
+    &mut self,
+    t: usize,
+    ts_val: i64,
     dividend: Option<&[f64]>,
     transfer_shares: Option<&[f64]>,
     right_shares: Option<&[f64]>,
@@ -229,6 +318,7 @@ impl PortfolioEngine {
           self.raw_cost_price[g] *= ratio;
         }
       }
+      let mut actual_paid_r = 0.0;
       if r_share > 0.0 && !r_share.is_nan() {
         let max_r = self.shares[g] * r_share;
         let (actual_r, right_cost) = if r_price > 0.0 && !r_price.is_nan() {
@@ -240,11 +330,30 @@ impl PortfolioEngine {
           let actual = max_r.min(affordable);
           let cost = actual * r_price;
           self.cash -= cost;
+          if actual + 1e-9 < max_r {
+            let forfeited = (max_r - actual).max(0.0);
+            let ref_p = if self.raw_mark_price[g] > 0.0 {
+              self.raw_mark_price[g]
+            } else {
+              self.raw_cost_price[g]
+            };
+            let ex_p = if ref_p > 0.0 {
+              let d = if div > 0.0 && !div.is_nan() { div } else { 0.0 };
+              let tr = if trans > 0.0 && !trans.is_nan() { trans } else { 0.0 };
+              (ref_p - d + r_share * r_price) / (1.0 + tr + r_share)
+            } else {
+              r_price
+            };
+            self.forfeited_rights_events += 1;
+            self.forfeited_rights_shares += forfeited;
+            self.forfeited_rights_loss += forfeited * (ex_p - r_price).max(0.0);
+          }
           (actual, cost)
         } else {
           (max_r, 0.0)
         };
         if actual_r > 0.0 {
+          actual_paid_r = actual_r;
           let old_sh = self.shares[g];
           let old_cost = old_sh * self.raw_cost_price[g];
           self.shares[g] += actual_r;
@@ -268,6 +377,7 @@ impl PortfolioEngine {
           }
         }
       }
+      apply_corp_to_lots(&mut self.lots[g], div, trans, actual_paid_r, ts_val, t);
     }
   }
 
@@ -345,6 +455,41 @@ impl PortfolioEngine {
     };
   }
 
+  #[inline]
+  #[allow(clippy::too_many_arguments)]
+  fn resolve_exec_inputs(
+    &self,
+    g: usize,
+    t: usize,
+    deal_p: f64,
+    volume_all: Option<&[f64]>,
+    amount_all: Option<&[f64]>,
+    volatility_all: Option<&[f64]>,
+    limit_up_all: Option<&[f64]>,
+    limit_down_all: Option<&[f64]>,
+  ) -> (Option<f64>, Option<f64>, f64, Option<f64>, Option<f64>, Option<f64>) {
+    let j = g * self.bars + t;
+    let mode_scale = if self.exec_mode == ExecMode::NextOpen {
+      self.open_participation_factor
+    } else {
+      1.0
+    };
+    let daily_vol = volume_all.and_then(|s| s.get(j).copied());
+    let eff_daily_amt = amount_all
+      .and_then(|s| s.get(j).copied())
+      .filter(|a| a.is_finite() && *a > 0.0)
+      .or_else(|| daily_vol.filter(|v| v.is_finite() && *v > 0.0).map(|v| v * deal_p))
+      .map(|a| a * mode_scale);
+    let vol_sigma = volatility_all
+      .and_then(|s| s.get(j).copied())
+      .filter(|v| v.is_finite() && *v > 0.0)
+      .unwrap_or(0.02);
+    let tick = self.price_tick.as_ref().and_then(|s| s.get(g).copied());
+    let lim_up = limit_up_all.and_then(|s| s.get(j).copied());
+    let lim_dn = limit_down_all.and_then(|s| s.get(j).copied());
+    (daily_vol, eff_daily_amt, vol_sigma, tick, lim_up, lim_dn)
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub fn sell_group(
     &mut self,
@@ -356,21 +501,108 @@ impl PortfolioEngine {
     out_actions: &mut [i32],
     out_action_shares: &mut [f64],
   ) {
+    self.sell_group_realism(
+      g,
+      t,
+      ts_val,
+      shares_to_sell,
+      deal_price,
+      None,
+      None,
+      None,
+      None,
+      None,
+      out_actions,
+      out_action_shares,
+    );
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub fn sell_group_realism(
+    &mut self,
+    g: usize,
+    t: usize,
+    ts_val: i64,
+    shares_to_sell: f64,
+    deal_price: f64,
+    volume_all: Option<&[f64]>,
+    amount_all: Option<&[f64]>,
+    volatility_all: Option<&[f64]>,
+    limit_up_all: Option<&[f64]>,
+    limit_down_all: Option<&[f64]>,
+    out_actions: &mut [i32],
+    out_action_shares: &mut [f64],
+  ) {
     let sh = self.shares[g];
     if sh <= 0.0 || shares_to_sell <= 0.0 || !is_valid_price(deal_price) {
       return;
     }
-    let actual_shares = sh.min(shares_to_sell);
-    if actual_shares <= 0.0 {
+    let desired_shares = sh.min(shares_to_sell);
+    if desired_shares <= 0.0 {
       return;
     }
-    let exec_price = deal_price * (1.0 - self.slippage);
+    let (daily_vol, eff_daily_amt, vol_sigma, tick, lim_up, lim_dn) = self.resolve_exec_inputs(
+      g,
+      t,
+      deal_price,
+      volume_all,
+      amount_all,
+      volatility_all,
+      limit_up_all,
+      limit_down_all,
+    );
+    let mode_scale = if self.exec_mode == ExecMode::NextOpen {
+      self.open_participation_factor
+    } else {
+      1.0
+    };
+    let cap_shares_opt = self
+      .max_participation
+      .zip(daily_vol)
+      .filter(|(c, v)| *c > 0.0 && c.is_finite() && *v > 0.0 && v.is_finite())
+      .map(|(c, v)| {
+        let mut cs = (v * c * mode_scale).floor();
+        if cs < sh && cs >= self.unit as f64 {
+          let raw_c = cs as u64;
+          cs = (raw_c - (raw_c % self.unit)) as f64;
+        }
+        cs
+      });
+    let actual_shares = match cap_shares_opt {
+      Some(cs) => desired_shares.min(cs),
+      None => desired_shares,
+    };
+    let est_notional = actual_shares * deal_price;
+    let exec_price = compute_exec_price(
+      deal_price,
+      false,
+      self.slippage,
+      self.impact_coeff,
+      est_notional,
+      eff_daily_amt,
+      vol_sigma,
+      tick,
+      self.clamp_exec_price,
+      lim_up,
+      lim_dn,
+    );
     if !is_valid_price(exec_price) {
       return;
     }
+    if desired_shares > actual_shares {
+      self.partial_fill_count += 1;
+      self.clipped_order_value += (desired_shares - actual_shares) * exec_price;
+    }
+    if actual_shares <= 0.0 {
+      return;
+    }
+    let div_tax =
+      consume_lots_for_sell(&mut self.lots[g], actual_shares, ts_val, t, self.dividend_tax);
     let val = actual_shares * exec_price;
     let fee = self.fees.get(ts_val).sell_fee(val);
-    self.cash += val - fee;
+    let total_fee = fee + div_tax;
+    self.cash += val - total_fee;
+    self.dividend_tax_paid += div_tax;
 
     let rem = sh - actual_shares;
     if rem <= 0.0 {
@@ -380,12 +612,13 @@ impl PortfolioEngine {
       self.adj_cost_price[g] = 0.0;
       self.dividends[g] = 0.0;
       self.entry_bars[g] = -1;
+      self.lots[g].clear();
     } else {
       self.dividends[g] *= rem / sh;
       self.shares[g] = rem;
       self.raw_mark_price[g] = exec_price;
     }
-    self.deducted += fee;
+    self.deducted += total_fee;
     let j = g * self.bars + t;
     out_actions[j] = ACTION_SELL;
     out_action_shares[j] = actual_shares;
@@ -397,7 +630,7 @@ impl PortfolioEngine {
       ACTION_SELL,
       actual_shares,
       deal_price,
-      fee,
+      total_fee,
       self.cash,
       self.shares[g],
       exec_price,
@@ -417,11 +650,89 @@ impl PortfolioEngine {
     out_actions: &mut [i32],
     out_action_shares: &mut [f64],
   ) {
+    self.buy_group_realism(
+      g,
+      t,
+      ts_val,
+      cash_budget,
+      deal_price,
+      raw_p,
+      fw_p,
+      None,
+      None,
+      None,
+      None,
+      None,
+      out_actions,
+      out_action_shares,
+    );
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub fn buy_group_realism(
+    &mut self,
+    g: usize,
+    t: usize,
+    ts_val: i64,
+    cash_budget: f64,
+    deal_price: f64,
+    raw_p: Option<f64>,
+    fw_p: Option<f64>,
+    volume_all: Option<&[f64]>,
+    amount_all: Option<&[f64]>,
+    volatility_all: Option<&[f64]>,
+    limit_up_all: Option<&[f64]>,
+    limit_down_all: Option<&[f64]>,
+    out_actions: &mut [i32],
+    out_action_shares: &mut [f64],
+  ) {
     if self.cash <= 0.0 || cash_budget <= 0.0 || !is_valid_price(deal_price) {
       return;
     }
     let budget = self.cash.min(cash_budget);
-    let exec_price = deal_price * (1.0 + self.slippage);
+    let (daily_vol, eff_daily_amt, vol_sigma, tick, lim_up, lim_dn) = self.resolve_exec_inputs(
+      g,
+      t,
+      deal_price,
+      volume_all,
+      amount_all,
+      volatility_all,
+      limit_up_all,
+      limit_down_all,
+    );
+    let mode_scale = if self.exec_mode == ExecMode::NextOpen {
+      self.open_participation_factor
+    } else {
+      1.0
+    };
+    let cap_shares_opt = self
+      .max_participation
+      .zip(daily_vol)
+      .filter(|(c, v)| *c > 0.0 && c.is_finite() && *v > 0.0 && v.is_finite())
+      .map(|(c, v)| {
+        let raw_cap = (v * c * mode_scale).floor() as u64;
+        (raw_cap - (raw_cap % self.unit)) as f64
+      });
+
+    let est_base = deal_price * (1.0 + self.slippage);
+    let mut est_sh = from_cash(budget, est_base, self.unit);
+    if let Some(cs) = cap_shares_opt {
+      est_sh = est_sh.min(cs);
+    }
+    let est_notional = est_sh * deal_price;
+    let exec_price = compute_exec_price(
+      deal_price,
+      true,
+      self.slippage,
+      self.impact_coeff,
+      est_notional,
+      eff_daily_amt,
+      vol_sigma,
+      tick,
+      self.clamp_exec_price,
+      lim_up,
+      lim_dn,
+    );
     if !is_valid_price(exec_price) {
       return;
     }
@@ -435,6 +746,18 @@ impl PortfolioEngine {
     }
     if buy_shares <= 0.0 {
       return;
+    }
+
+    if let Some(cs) = cap_shares_opt {
+      if buy_shares > cs {
+        self.partial_fill_count += 1;
+        self.clipped_order_value += (buy_shares - cs) * exec_price;
+        buy_shares = cs;
+        fee = fee_rule.buy_fee(buy_shares * exec_price);
+        if buy_shares <= 0.0 {
+          return;
+        }
+      }
     }
 
     let buy_adj_cost = match (raw_p, fw_p) {
@@ -456,6 +779,12 @@ impl PortfolioEngine {
     self.adj_cost_price[g] = total_adj / new_shares;
     self.raw_mark_price[g] = exec_price;
     self.deducted += fee;
+    self.lots[g].push_back(TaxLot {
+      entry_ts: ts_val,
+      entry_bar: t,
+      shares: buy_shares,
+      pending_div_per_share: 0.0,
+    });
 
     let j = g * self.bars + t;
     out_actions[j] = ACTION_BUY;
@@ -494,6 +823,56 @@ impl PortfolioEngine {
     out_assets: &mut [f64],
     out_ror: &mut [f64],
   ) -> Result<(), Error> {
+    self.rebalance_step_realism(
+      t,
+      ts_val,
+      target_weights,
+      deal_prices,
+      mark_prices,
+      None,
+      limited,
+      tolerance,
+      universe_mask,
+      raw_prices_all,
+      fw_prices_all,
+      None,
+      None,
+      None,
+      None,
+      None,
+      out_actions,
+      out_action_shares,
+      out_cash,
+      out_assets,
+      out_ror,
+    )
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub fn rebalance_step_realism(
+    &mut self,
+    t: usize,
+    ts_val: i64,
+    target_weights: &[f64],
+    deal_prices: &[f64],
+    mark_prices: &[f64],
+    ref_prices: Option<&[f64]>,
+    limited: Option<&[i32]>,
+    tolerance: Option<f64>,
+    universe_mask: Option<&[bool]>,
+    raw_prices_all: Option<&[f64]>,
+    fw_prices_all: Option<&[f64]>,
+    volume_all: Option<&[f64]>,
+    amount_all: Option<&[f64]>,
+    volatility_all: Option<&[f64]>,
+    limit_up_all: Option<&[f64]>,
+    limit_down_all: Option<&[f64]>,
+    out_actions: &mut [i32],
+    out_action_shares: &mut [f64],
+    out_cash: &mut [f64],
+    out_assets: &mut [f64],
+    out_ror: &mut [f64],
+  ) -> Result<(), Error> {
     if target_weights.len() != self.groups
       || deal_prices.len() != self.groups
       || mark_prices.len() != self.groups
@@ -519,14 +898,24 @@ impl PortfolioEngine {
       }
     }
 
-    // Update current valuation with deal_prices where valid before computing targets
+    let val_price_of = |g: usize| -> f64 {
+      if let Some(rp) = ref_prices {
+        let p = rp[g];
+        if is_valid_price(p) {
+          return p;
+        }
+      }
+      deal_prices[g]
+    };
+
+    // Update current valuation before computing targets
     for g in 0..self.groups {
       if !self.tradable_mask[g] {
         continue;
       }
-      let dp_g = deal_prices[g];
-      if is_valid_price(dp_g) && self.shares[g] > 0.0 {
-        self.raw_mark_price[g] = dp_g;
+      let vp_g = val_price_of(g);
+      if is_valid_price(vp_g) && self.shares[g] > 0.0 {
+        self.raw_mark_price[g] = vp_g;
       }
     }
 
@@ -538,11 +927,11 @@ impl PortfolioEngine {
         if !self.tradable_mask[g] || weights[g] == 0.0 {
           continue;
         }
-        let dp_g = deal_prices[g];
-        if !is_valid_price(dp_g) {
+        let vp_g = val_price_of(g);
+        if !is_valid_price(vp_g) {
           continue;
         }
-        let curr_val = self.shares[g] * dp_g;
+        let curr_val = self.shares[g] * vp_g;
         let curr_w = curr_val / total_equity;
         if (weights[g] - curr_w).abs() <= tol {
           target_values[g] = curr_val;
@@ -562,17 +951,45 @@ impl PortfolioEngine {
       if !is_valid_price(dp_g) {
         continue;
       }
+      let vp_g = val_price_of(g);
+      let sizing_p = if is_valid_price(vp_g) { vp_g } else { dp_g };
       let sh = self.shares[g];
-      let curr_val = sh * dp_g;
+      let curr_val = sh * sizing_p;
       let tgt_val = target_values[g];
       if tgt_val == 0.0 && sh > 0.0 {
-        self.sell_group(g, t, ts_val, sh, dp_g, out_actions, out_action_shares);
+        self.sell_group_realism(
+          g,
+          t,
+          ts_val,
+          sh,
+          dp_g,
+          volume_all,
+          amount_all,
+          volatility_all,
+          limit_up_all,
+          limit_down_all,
+          out_actions,
+          out_action_shares,
+        );
       } else if curr_val > tgt_val {
         let excess_val = curr_val - tgt_val;
-        let raw_sh = (excess_val / dp_g).floor() as u64;
+        let raw_sh = (excess_val / sizing_p).floor() as u64;
         let sh_sell = (raw_sh - (raw_sh % self.unit)) as f64;
         if sh_sell > 0.0 {
-          self.sell_group(g, t, ts_val, sh_sell, dp_g, out_actions, out_action_shares);
+          self.sell_group_realism(
+            g,
+            t,
+            ts_val,
+            sh_sell,
+            dp_g,
+            volume_all,
+            amount_all,
+            volatility_all,
+            limit_up_all,
+            limit_down_all,
+            out_actions,
+            out_action_shares,
+          );
         }
       }
     }
@@ -594,7 +1011,9 @@ impl PortfolioEngine {
       if !is_valid_price(dp_g) {
         continue;
       }
-      let curr_val = self.shares[g] * dp_g;
+      let vp_g = val_price_of(g);
+      let sizing_p = if is_valid_price(vp_g) { vp_g } else { dp_g };
+      let curr_val = self.shares[g] * sizing_p;
       let tgt_val = target_values[g];
       if tgt_val > curr_val {
         let def = tgt_val - curr_val;
@@ -609,7 +1028,7 @@ impl PortfolioEngine {
         let j = g * self.bars + t;
         let rp = raw_prices_all.map(|s| s[j]);
         let fp = fw_prices_all.map(|s| s[j]);
-        self.buy_group(
+        self.buy_group_realism(
           g,
           t,
           ts_val,
@@ -617,6 +1036,11 @@ impl PortfolioEngine {
           dp_g,
           rp,
           fp,
+          volume_all,
+          amount_all,
+          volatility_all,
+          limit_up_all,
+          limit_down_all,
           out_actions,
           out_action_shares,
         );
@@ -644,6 +1068,62 @@ impl PortfolioEngine {
     universe_mask: Option<&[bool]>,
     raw_prices_all: Option<&[f64]>,
     fw_prices_all: Option<&[f64]>,
+    out_actions: &mut [i32],
+    out_action_shares: &mut [f64],
+    out_cash: &mut [f64],
+    out_assets: &mut [f64],
+    out_ror: &mut [f64],
+  ) -> Result<(), Error> {
+    self.step_bar_realism(
+      t,
+      sig_i,
+      ts_val,
+      skip_trade,
+      sell_percents_all,
+      buy_percents_all,
+      target_weights_bar,
+      tolerance,
+      deal_prices_all,
+      mark_prices_all,
+      limited_all,
+      universe_mask,
+      raw_prices_all,
+      fw_prices_all,
+      None,
+      None,
+      None,
+      None,
+      None,
+      out_actions,
+      out_action_shares,
+      out_cash,
+      out_assets,
+      out_ror,
+    )
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub fn step_bar_realism(
+    &mut self,
+    t: usize,
+    sig_i: usize,
+    ts_val: i64,
+    skip_trade: bool,
+    sell_percents_all: &[f64],
+    buy_percents_all: &[f64],
+    target_weights_bar: Option<&[f64]>,
+    tolerance: Option<f64>,
+    deal_prices_all: &[f64],
+    mark_prices_all: &[f64],
+    limited_all: Option<&[i32]>,
+    universe_mask: Option<&[bool]>,
+    raw_prices_all: Option<&[f64]>,
+    fw_prices_all: Option<&[f64]>,
+    volume_all: Option<&[f64]>,
+    amount_all: Option<&[f64]>,
+    volatility_all: Option<&[f64]>,
+    limit_up_all: Option<&[f64]>,
+    limit_down_all: Option<&[f64]>,
     out_actions: &mut [i32],
     out_action_shares: &mut [f64],
     out_cash: &mut [f64],
@@ -701,7 +1181,20 @@ impl PortfolioEngine {
       }
       if shares_to_sell > 0.0 {
         let dp_g = deal_prices_all[idx_now];
-        self.sell_group(g, t, ts_val, shares_to_sell, dp_g, out_actions, out_action_shares);
+        self.sell_group_realism(
+          g,
+          t,
+          ts_val,
+          shares_to_sell,
+          dp_g,
+          volume_all,
+          amount_all,
+          volatility_all,
+          limit_up_all,
+          limit_down_all,
+          out_actions,
+          out_action_shares,
+        );
         if !has_explicit_sells {
           sold_p = vec![0.0; self.groups];
           has_explicit_sells = true;
@@ -730,6 +1223,11 @@ impl PortfolioEngine {
 
       let mut deal_bar = Vec::with_capacity(self.groups);
       let mut mark_bar = Vec::with_capacity(self.groups);
+      let mut ref_bar = if self.rebalance_use_signal_price {
+        Some(Vec::with_capacity(self.groups))
+      } else {
+        None
+      };
       let mut lim_bar_vec = if limited_all.is_some() {
         Some(Vec::with_capacity(self.groups))
       } else {
@@ -739,22 +1237,31 @@ impl PortfolioEngine {
         let j = g * self.bars + t;
         deal_bar.push(deal_prices_all[j]);
         mark_bar.push(mark_prices_all[j]);
+        if let Some(rb) = ref_bar.as_mut() {
+          rb.push(mark_prices_all[g * self.bars + sig_i]);
+        }
         if let (Some(l_all), Some(lb)) = (limited_all, lim_bar_vec.as_mut()) {
           lb.push(l_all[j]);
         }
       }
 
-      return self.rebalance_step(
+      return self.rebalance_step_realism(
         t,
         ts_val,
         tw_slice,
         &deal_bar,
         &mark_bar,
+        ref_bar.as_deref(),
         lim_bar_vec.as_deref(),
         tolerance,
         universe_mask,
         raw_prices_all,
         fw_prices_all,
+        volume_all,
+        amount_all,
+        volatility_all,
+        limit_up_all,
+        limit_down_all,
         out_actions,
         out_action_shares,
         out_cash,
@@ -792,7 +1299,7 @@ impl PortfolioEngine {
           let dp_g = deal_prices_all[j];
           let rp = raw_prices_all.map(|s| s[j]);
           let fp = fw_prices_all.map(|s| s[j]);
-          self.buy_group(
+          self.buy_group_realism(
             g,
             t,
             ts_val,
@@ -800,6 +1307,11 @@ impl PortfolioEngine {
             dp_g,
             rp,
             fp,
+            volume_all,
+            amount_all,
+            volatility_all,
+            limit_up_all,
+            limit_down_all,
             out_actions,
             out_action_shares,
           );

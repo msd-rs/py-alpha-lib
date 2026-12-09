@@ -16,6 +16,12 @@ pub struct MarketSlices<'a> {
   pub transfer_shares: Option<&'a [f64]>,
   pub right_shares: Option<&'a [f64]>,
   pub right_price: Option<&'a [f64]>,
+  pub volume: Option<&'a [f64]>,
+  pub amount: Option<&'a [f64]>,
+  pub volatility: Option<&'a [f64]>,
+  pub limit_up_price: Option<&'a [f64]>,
+  pub limit_down_price: Option<&'a [f64]>,
+  pub price_tick: Option<&'a [f64]>,
 }
 
 impl<'a> MarketSlices<'a> {
@@ -59,6 +65,30 @@ impl<'a> MarketSlices<'a> {
     }
     if let Some(s) = self.right_price {
       check("right_price", s.len())?;
+    }
+    if let Some(s) = self.volume {
+      check("volume", s.len())?;
+    }
+    if let Some(s) = self.amount {
+      check("amount", s.len())?;
+    }
+    if let Some(s) = self.volatility {
+      check("volatility", s.len())?;
+    }
+    if let Some(s) = self.limit_up_price {
+      check("limit_up_price", s.len())?;
+    }
+    if let Some(s) = self.limit_down_price {
+      check("limit_down_price", s.len())?;
+    }
+    if let Some(s) = self.price_tick {
+      if s.len() != self.groups {
+        return Err(Error::InvalidParameter(format!(
+          "price_tick length ({}) does not match groups ({})",
+          s.len(),
+          self.groups
+        )));
+      }
     }
     Ok(())
   }

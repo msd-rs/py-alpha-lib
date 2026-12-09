@@ -143,6 +143,7 @@ def TRANCHE_RETURNS(
   *,
   entry_lag: int = 1,
   entry_mask: np.ndarray | None = None,
+  exit_mask: np.ndarray | None = None,
   groups: int | None = None,
 ) -> np.ndarray:
   """Compute overlapping equal-weight tranche daily returns across all buckets and periods.
@@ -173,6 +174,13 @@ def TRANCHE_RETURNS(
     )
     _check_same_grid(g, b, g_em, b_em, "bins", "entry_mask")
 
+  ex_f: np.ndarray | None = None
+  if exit_mask is not None:
+    ex_f, g_ex, b_ex = _prepare_matrix(
+      exit_mask, np.bool_, groups=groups if groups is not None else g, name="exit_mask"
+    )
+    _check_same_grid(g, b, g_ex, b_ex, "bins", "exit_mask")
+
   p_list = [int(p) for p in periods]
   raw = _algo.tranche_returns(
     g,
@@ -184,6 +192,7 @@ def TRANCHE_RETURNS(
     int(n_buckets),
     entry_lag=int(entry_lag),
     entry_mask=em_f,
+    exit_mask=ex_f,
   )
   return raw.reshape(len(p_list), int(n_buckets) + 1, b)
 

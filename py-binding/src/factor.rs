@@ -83,7 +83,7 @@ pub fn cc_spearman_matrix<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (groups, bars, bins, step_first, step_cont, periods, n_buckets, *, entry_lag = 1, entry_mask = None))]
+#[pyo3(signature = (groups, bars, bins, step_first, step_cont, periods, n_buckets, *, entry_lag = 1, entry_mask = None, exit_mask = None))]
 #[allow(clippy::too_many_arguments)]
 pub fn tranche_returns<'py>(
   py: Python<'py>,
@@ -96,15 +96,17 @@ pub fn tranche_returns<'py>(
   n_buckets: usize,
   entry_lag: usize,
   entry_mask: Option<PyReadonlyArray1<'py, bool>>,
+  exit_mask: Option<PyReadonlyArray1<'py, bool>>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
   let bs = bins.as_slice()?;
   let sf = step_first.as_slice()?;
   let sc = step_cont.as_slice()?;
   let em = entry_mask.as_ref().map(|a| a.as_slice()).transpose()?;
+  let ex = exit_mask.as_ref().map(|a| a.as_slice()).transpose()?;
   let out = py
     .detach(|| {
       factor::tranche_returns(
-        groups, bars, bs, em, sf, sc, &periods, n_buckets, entry_lag,
+        groups, bars, bs, em, ex, sf, sc, &periods, n_buckets, entry_lag,
       )
     })
     .map_err(|e| PyValueError::new_err(e.to_string()))?;

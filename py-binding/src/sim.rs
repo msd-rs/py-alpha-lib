@@ -99,6 +99,12 @@ fn snapshot_to_pydict<'py>(py: Python<'py>, snap: AccountSnapshot) -> PyResult<B
   d.set_item("per_assets", snap.per_assets.into_pyarray(py))?;
   d.set_item("deducted", snap.deducted.into_pyarray(py))?;
   d.set_item("holding_bars", snap.holding_bars.into_pyarray(py))?;
+  d.set_item("dividend_tax_paid", snap.dividend_tax_paid.into_pyarray(py))?;
+  d.set_item("partial_fill_count", snap.partial_fill_count.into_pyarray(py))?;
+  d.set_item("clipped_order_value", snap.clipped_order_value.into_pyarray(py))?;
+  d.set_item("forfeited_rights_events", snap.forfeited_rights_events.into_pyarray(py))?;
+  d.set_item("forfeited_rights_shares", snap.forfeited_rights_shares.into_pyarray(py))?;
+  d.set_item("forfeited_rights_loss", snap.forfeited_rights_loss.into_pyarray(py))?;
   Ok(d)
 }
 
@@ -116,6 +122,11 @@ fn build_sim_config(
   take_profit: Option<f64>,
   trailing_stop: Option<f64>,
   max_holding_days: Option<u32>,
+  max_participation: Option<f64>,
+  open_participation_factor: f64,
+  impact_coeff: f64,
+  clamp_exec_price: bool,
+  dividend_tax: bool,
 ) -> PyResult<SimConfig> {
   Ok(SimConfig {
     initial_cash,
@@ -132,6 +143,11 @@ fn build_sim_config(
       trailing_stop,
       max_holding_days,
     },
+    max_participation,
+    open_participation_factor,
+    impact_coeff,
+    clamp_exec_price,
+    dividend_tax,
   })
 }
 
@@ -156,6 +172,12 @@ fn build_sim_config(
   transfer_shares = None,
   right_shares = None,
   right_price = None,
+  volume = None,
+  amount = None,
+  volatility = None,
+  limit_up_price = None,
+  limit_down_price = None,
+  price_tick = None,
   initial_cash = 100000.0,
   unit = 100,
   slippage = 0.0,
@@ -168,6 +190,11 @@ fn build_sim_config(
   take_profit = None,
   trailing_stop = None,
   max_holding_days = None,
+  max_participation = None,
+  open_participation_factor = 0.15,
+  impact_coeff = 0.0,
+  clamp_exec_price = false,
+  dividend_tax = false,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn sim_accounts_into<'py>(
@@ -190,6 +217,12 @@ pub fn sim_accounts_into<'py>(
   transfer_shares: Option<PyReadonlyArray1<'py, f64>>,
   right_shares: Option<PyReadonlyArray1<'py, f64>>,
   right_price: Option<PyReadonlyArray1<'py, f64>>,
+  volume: Option<PyReadonlyArray1<'py, f64>>,
+  amount: Option<PyReadonlyArray1<'py, f64>>,
+  volatility: Option<PyReadonlyArray1<'py, f64>>,
+  limit_up_price: Option<PyReadonlyArray1<'py, f64>>,
+  limit_down_price: Option<PyReadonlyArray1<'py, f64>>,
+  price_tick: Option<PyReadonlyArray1<'py, f64>>,
   initial_cash: f64,
   unit: u64,
   slippage: f64,
@@ -202,6 +235,11 @@ pub fn sim_accounts_into<'py>(
   take_profit: Option<f64>,
   trailing_stop: Option<f64>,
   max_holding_days: Option<u32>,
+  max_participation: Option<f64>,
+  open_participation_factor: f64,
+  impact_coeff: f64,
+  clamp_exec_price: bool,
+  dividend_tax: bool,
 ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
   let cfg = build_sim_config(
     initial_cash,
@@ -216,6 +254,11 @@ pub fn sim_accounts_into<'py>(
     take_profit,
     trailing_stop,
     max_holding_days,
+    max_participation,
+    open_participation_factor,
+    impact_coeff,
+    clamp_exec_price,
+    dividend_tax,
   )?;
 
   let ts_s = ts.as_slice()?;
@@ -230,6 +273,12 @@ pub fn sim_accounts_into<'py>(
   let trans_s = transfer_shares.as_ref().map(|a| a.as_slice()).transpose()?;
   let rs_s = right_shares.as_ref().map(|a| a.as_slice()).transpose()?;
   let rp_s = right_price.as_ref().map(|a| a.as_slice()).transpose()?;
+  let vol_s = volume.as_ref().map(|a| a.as_slice()).transpose()?;
+  let amt_s = amount.as_ref().map(|a| a.as_slice()).transpose()?;
+  let sigma_s = volatility.as_ref().map(|a| a.as_slice()).transpose()?;
+  let lup_s = limit_up_price.as_ref().map(|a| a.as_slice()).transpose()?;
+  let ldn_s = limit_down_price.as_ref().map(|a| a.as_slice()).transpose()?;
+  let tick_s = price_tick.as_ref().map(|a| a.as_slice()).transpose()?;
 
   let oa = out_assets.as_slice_mut()?;
   let oror = out_ror.as_slice_mut()?;
@@ -249,6 +298,12 @@ pub fn sim_accounts_into<'py>(
     transfer_shares: trans_s,
     right_shares: rs_s,
     right_price: rp_s,
+    volume: vol_s,
+    amount: amt_s,
+    volatility: sigma_s,
+    limit_up_price: lup_s,
+    limit_down_price: ldn_s,
+    price_tick: tick_s,
   };
 
   let (trades, snap) = py
@@ -282,6 +337,11 @@ impl PyAccountBatch {
     take_profit = None,
     trailing_stop = None,
     max_holding_days = None,
+    max_participation = None,
+    open_participation_factor = 0.15,
+    impact_coeff = 0.0,
+    clamp_exec_price = false,
+    dividend_tax = false,
   ))]
   #[allow(clippy::too_many_arguments)]
   fn new(
@@ -299,6 +359,11 @@ impl PyAccountBatch {
     take_profit: Option<f64>,
     trailing_stop: Option<f64>,
     max_holding_days: Option<u32>,
+    max_participation: Option<f64>,
+    open_participation_factor: f64,
+    impact_coeff: f64,
+    clamp_exec_price: bool,
+    dividend_tax: bool,
   ) -> PyResult<Self> {
     let cfg = build_sim_config(
       initial_cash,
@@ -313,6 +378,11 @@ impl PyAccountBatch {
       take_profit,
       trailing_stop,
       max_holding_days,
+      max_participation,
+      open_participation_factor,
+      impact_coeff,
+      clamp_exec_price,
+      dividend_tax,
     )?;
     let inner = AccountBatch::new(groups, bars, cfg)
       .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -338,6 +408,12 @@ impl PyAccountBatch {
     transfer_shares = None,
     right_shares = None,
     right_price = None,
+    volume = None,
+    amount = None,
+    volatility = None,
+    limit_up_price = None,
+    limit_down_price = None,
+    price_tick = None,
   ))]
   #[allow(clippy::too_many_arguments)]
   fn step_bar<'py>(
@@ -360,6 +436,12 @@ impl PyAccountBatch {
     transfer_shares: Option<PyReadonlyArray1<'py, f64>>,
     right_shares: Option<PyReadonlyArray1<'py, f64>>,
     right_price: Option<PyReadonlyArray1<'py, f64>>,
+    volume: Option<PyReadonlyArray1<'py, f64>>,
+    amount: Option<PyReadonlyArray1<'py, f64>>,
+    volatility: Option<PyReadonlyArray1<'py, f64>>,
+    limit_up_price: Option<PyReadonlyArray1<'py, f64>>,
+    limit_down_price: Option<PyReadonlyArray1<'py, f64>>,
+    price_tick: Option<PyReadonlyArray1<'py, f64>>,
   ) -> PyResult<()> {
     let ts_s = ts.as_slice()?;
     let price_s = price.as_slice()?;
@@ -373,6 +455,12 @@ impl PyAccountBatch {
     let trans_s = transfer_shares.as_ref().map(|a| a.as_slice()).transpose()?;
     let rs_s = right_shares.as_ref().map(|a| a.as_slice()).transpose()?;
     let rp_s = right_price.as_ref().map(|a| a.as_slice()).transpose()?;
+    let vol_s = volume.as_ref().map(|a| a.as_slice()).transpose()?;
+    let amt_s = amount.as_ref().map(|a| a.as_slice()).transpose()?;
+    let sigma_s = volatility.as_ref().map(|a| a.as_slice()).transpose()?;
+    let lup_s = limit_up_price.as_ref().map(|a| a.as_slice()).transpose()?;
+    let ldn_s = limit_down_price.as_ref().map(|a| a.as_slice()).transpose()?;
+    let tick_s = price_tick.as_ref().map(|a| a.as_slice()).transpose()?;
 
     let oa = out_assets.as_slice_mut()?;
     let oror = out_ror.as_slice_mut()?;
@@ -392,6 +480,12 @@ impl PyAccountBatch {
       transfer_shares: trans_s,
       right_shares: rs_s,
       right_price: rp_s,
+      volume: vol_s,
+      amount: amt_s,
+      volatility: sigma_s,
+      limit_up_price: lup_s,
+      limit_down_price: ldn_s,
+      price_tick: tick_s,
     };
 
     py.detach(|| {
@@ -411,7 +505,9 @@ impl PyAccountBatch {
     right_price = None,
     raw_prices = None,
     fw_prices = None,
+    ts_all = None,
   ))]
+  #[allow(clippy::too_many_arguments)]
   fn apply_corporate_actions_bar<'py>(
     &mut self,
     bar: usize,
@@ -421,6 +517,7 @@ impl PyAccountBatch {
     right_price: Option<PyReadonlyArray1<'py, f64>>,
     raw_prices: Option<PyReadonlyArray1<'py, f64>>,
     fw_prices: Option<PyReadonlyArray1<'py, f64>>,
+    ts_all: Option<PyReadonlyArray1<'py, i64>>,
   ) -> PyResult<()> {
     let div_s = dividend.as_ref().map(|a| a.as_slice()).transpose()?;
     let trans_s = transfer_shares.as_ref().map(|a| a.as_slice()).transpose()?;
@@ -428,9 +525,10 @@ impl PyAccountBatch {
     let rp_s = right_price.as_ref().map(|a| a.as_slice()).transpose()?;
     let raw_s = raw_prices.as_ref().map(|a| a.as_slice()).transpose()?;
     let fw_s = fw_prices.as_ref().map(|a| a.as_slice()).transpose()?;
+    let ts_s = ts_all.as_ref().map(|a| a.as_slice()).transpose()?;
     self
       .inner
-      .apply_corporate_actions_bar(bar, div_s, trans_s, rs_s, rp_s, raw_s, fw_s)
+      .apply_corporate_actions_bar(bar, div_s, trans_s, rs_s, rp_s, raw_s, fw_s, ts_s)
       .map_err(|e| PyValueError::new_err(e.to_string()))
   }
 
@@ -507,6 +605,14 @@ impl PyPortfolioEngine {
     dividend = None,
     transfer_shares = None,
     right_shares = None,
+    exec_mode = "next_vwap",
+    max_participation = None,
+    open_participation_factor = 0.15,
+    impact_coeff = 0.0,
+    clamp_exec_price = false,
+    dividend_tax = false,
+    rebalance_use_signal_price = false,
+    price_tick = None,
   ))]
   #[allow(clippy::too_many_arguments)]
   fn new(
@@ -521,14 +627,24 @@ impl PyPortfolioEngine {
     dividend: Option<PyReadonlyArray1<'_, f64>>,
     transfer_shares: Option<PyReadonlyArray1<'_, f64>>,
     right_shares: Option<PyReadonlyArray1<'_, f64>>,
+    exec_mode: &str,
+    max_participation: Option<f64>,
+    open_participation_factor: f64,
+    impact_coeff: f64,
+    clamp_exec_price: bool,
+    dividend_tax: bool,
+    rebalance_use_signal_price: bool,
+    price_tick: Option<PyReadonlyArray1<'_, f64>>,
   ) -> PyResult<Self> {
     let mask = tradable_mask.as_slice()?.to_vec();
     let fee_sched = parse_fee_schedule(fees)?;
     let div_s = dividend.as_ref().map(|a| a.as_slice()).transpose()?;
     let trans_s = transfer_shares.as_ref().map(|a| a.as_slice()).transpose()?;
     let rs_s = right_shares.as_ref().map(|a| a.as_slice()).transpose()?;
+    let pt_vec = price_tick.as_ref().map(|a| a.as_slice()).transpose()?.map(|s| s.to_vec());
+    let em = parse_exec_mode(exec_mode)?;
 
-    let inner = PortfolioEngine::new(
+    let mut inner = PortfolioEngine::new(
       groups,
       bars,
       initial_cash,
@@ -542,6 +658,18 @@ impl PyPortfolioEngine {
       rs_s,
     )
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    inner
+      .set_realism_config(
+        em,
+        max_participation,
+        open_participation_factor,
+        impact_coeff,
+        clamp_exec_price,
+        dividend_tax,
+        rebalance_use_signal_price,
+        pt_vec,
+      )
+      .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(Self { inner })
   }
 
@@ -553,6 +681,36 @@ impl PyPortfolioEngine {
   #[getter]
   fn deducted(&self) -> f64 {
     self.inner.deducted
+  }
+
+  #[getter]
+  fn dividend_tax_paid(&self) -> f64 {
+    self.inner.dividend_tax_paid
+  }
+
+  #[getter]
+  fn partial_fill_count(&self) -> u64 {
+    self.inner.partial_fill_count
+  }
+
+  #[getter]
+  fn clipped_order_value(&self) -> f64 {
+    self.inner.clipped_order_value
+  }
+
+  #[getter]
+  fn forfeited_rights_events(&self) -> u64 {
+    self.inner.forfeited_rights_events
+  }
+
+  #[getter]
+  fn forfeited_rights_shares(&self) -> f64 {
+    self.inner.forfeited_rights_shares
+  }
+
+  #[getter]
+  fn forfeited_rights_loss(&self) -> f64 {
+    self.inner.forfeited_rights_loss
   }
 
   #[getter]
@@ -625,7 +783,10 @@ impl PyPortfolioEngine {
     right_price = None,
     raw_prices = None,
     fw_prices = None,
+    *,
+    ts_val = None,
   ))]
+  #[allow(clippy::too_many_arguments)]
   fn apply_corporate_actions<'py>(
     &mut self,
     bar: usize,
@@ -635,6 +796,7 @@ impl PyPortfolioEngine {
     right_price: Option<PyReadonlyArray1<'py, f64>>,
     raw_prices: Option<PyReadonlyArray1<'py, f64>>,
     fw_prices: Option<PyReadonlyArray1<'py, f64>>,
+    ts_val: Option<i64>,
   ) -> PyResult<()> {
     let div_s = dividend.as_ref().map(|a| a.as_slice()).transpose()?;
     let trans_s = transfer_shares.as_ref().map(|a| a.as_slice()).transpose()?;
@@ -642,9 +804,15 @@ impl PyPortfolioEngine {
     let rp_s = right_price.as_ref().map(|a| a.as_slice()).transpose()?;
     let raw_s = raw_prices.as_ref().map(|a| a.as_slice()).transpose()?;
     let fw_s = fw_prices.as_ref().map(|a| a.as_slice()).transpose()?;
-    self
-      .inner
-      .apply_corporate_actions(bar, div_s, trans_s, rs_s, rp_s, raw_s, fw_s);
+    if let Some(tv) = ts_val {
+      self.inner.apply_corporate_actions_with_ts(
+        bar, tv, div_s, trans_s, rs_s, rp_s, raw_s, fw_s,
+      );
+    } else {
+      self
+        .inner
+        .apply_corporate_actions(bar, div_s, trans_s, rs_s, rp_s, raw_s, fw_s);
+    }
     Ok(())
   }
 
@@ -705,6 +873,11 @@ impl PyPortfolioEngine {
     universe_mask = None,
     raw_prices_all = None,
     fw_prices_all = None,
+    volume_all = None,
+    amount_all = None,
+    volatility_all = None,
+    limit_up_all = None,
+    limit_down_all = None,
   ))]
   #[allow(clippy::too_many_arguments)]
   fn step_bar<'py>(
@@ -729,6 +902,11 @@ impl PyPortfolioEngine {
     universe_mask: Option<PyReadonlyArray1<'py, bool>>,
     raw_prices_all: Option<PyReadonlyArray1<'py, f64>>,
     fw_prices_all: Option<PyReadonlyArray1<'py, f64>>,
+    volume_all: Option<PyReadonlyArray1<'py, f64>>,
+    amount_all: Option<PyReadonlyArray1<'py, f64>>,
+    volatility_all: Option<PyReadonlyArray1<'py, f64>>,
+    limit_up_all: Option<PyReadonlyArray1<'py, f64>>,
+    limit_down_all: Option<PyReadonlyArray1<'py, f64>>,
   ) -> PyResult<()> {
     let sp = sell_percents_all.as_slice()?;
     let bp = buy_percents_all.as_slice()?;
@@ -739,6 +917,11 @@ impl PyPortfolioEngine {
     let umask = universe_mask.as_ref().map(|a| a.as_slice()).transpose()?;
     let rpa = raw_prices_all.as_ref().map(|a| a.as_slice()).transpose()?;
     let fpa = fw_prices_all.as_ref().map(|a| a.as_slice()).transpose()?;
+    let va = volume_all.as_ref().map(|a| a.as_slice()).transpose()?;
+    let aa = amount_all.as_ref().map(|a| a.as_slice()).transpose()?;
+    let sa = volatility_all.as_ref().map(|a| a.as_slice()).transpose()?;
+    let lua = limit_up_all.as_ref().map(|a| a.as_slice()).transpose()?;
+    let lda = limit_down_all.as_ref().map(|a| a.as_slice()).transpose()?;
 
     let oact = out_actions.as_slice_mut()?;
     let osh = out_action_shares.as_slice_mut()?;
@@ -747,7 +930,7 @@ impl PyPortfolioEngine {
     let oror = out_ror.as_slice_mut()?;
 
     py.detach(|| {
-      self.inner.step_bar(
+      self.inner.step_bar_realism(
         bar,
         sig_i,
         ts_val,
@@ -762,6 +945,11 @@ impl PyPortfolioEngine {
         umask,
         rpa,
         fpa,
+        va,
+        aa,
+        sa,
+        lua,
+        lda,
         oact,
         osh,
         oc,
@@ -789,6 +977,12 @@ impl PyPortfolioEngine {
     universe_mask = None,
     raw_prices_all = None,
     fw_prices_all = None,
+    ref_prices = None,
+    volume_all = None,
+    amount_all = None,
+    volatility_all = None,
+    limit_up_all = None,
+    limit_down_all = None,
   ))]
   #[allow(clippy::too_many_arguments)]
   fn rebalance_step<'py>(
@@ -808,6 +1002,12 @@ impl PyPortfolioEngine {
     universe_mask: Option<PyReadonlyArray1<'py, bool>>,
     raw_prices_all: Option<PyReadonlyArray1<'py, f64>>,
     fw_prices_all: Option<PyReadonlyArray1<'py, f64>>,
+    ref_prices: Option<PyReadonlyArray1<'py, f64>>,
+    volume_all: Option<PyReadonlyArray1<'py, f64>>,
+    amount_all: Option<PyReadonlyArray1<'py, f64>>,
+    volatility_all: Option<PyReadonlyArray1<'py, f64>>,
+    limit_up_all: Option<PyReadonlyArray1<'py, f64>>,
+    limit_down_all: Option<PyReadonlyArray1<'py, f64>>,
   ) -> PyResult<()> {
     let tw = target_weights.as_slice()?;
     let dp = deal_prices.as_slice()?;
@@ -816,6 +1016,12 @@ impl PyPortfolioEngine {
     let umask = universe_mask.as_ref().map(|a| a.as_slice()).transpose()?;
     let rpa = raw_prices_all.as_ref().map(|a| a.as_slice()).transpose()?;
     let fpa = fw_prices_all.as_ref().map(|a| a.as_slice()).transpose()?;
+    let rp = ref_prices.as_ref().map(|a| a.as_slice()).transpose()?;
+    let va = volume_all.as_ref().map(|a| a.as_slice()).transpose()?;
+    let aa = amount_all.as_ref().map(|a| a.as_slice()).transpose()?;
+    let sa = volatility_all.as_ref().map(|a| a.as_slice()).transpose()?;
+    let lua = limit_up_all.as_ref().map(|a| a.as_slice()).transpose()?;
+    let lda = limit_down_all.as_ref().map(|a| a.as_slice()).transpose()?;
 
     let oact = out_actions.as_slice_mut()?;
     let osh = out_action_shares.as_slice_mut()?;
@@ -825,8 +1031,9 @@ impl PyPortfolioEngine {
 
     self
       .inner
-      .rebalance_step(
-        bar, ts_val, tw, dp, mp, lim, tolerance, umask, rpa, fpa, oact, osh, oc, oa, oror,
+      .rebalance_step_realism(
+        bar, ts_val, tw, dp, mp, rp, lim, tolerance, umask, rpa, fpa, va, aa, sa, lua, lda, oact,
+        osh, oc, oa, oror,
       )
       .map_err(|e| PyValueError::new_err(e.to_string()))
   }

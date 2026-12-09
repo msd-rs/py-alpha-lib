@@ -64,6 +64,12 @@ class MarketData:
   fw_price: np.ndarray | None = None
   limited: np.ndarray | None = None
   corp_actions: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+  volume: np.ndarray | None = None
+  amount: np.ndarray | None = None
+  volatility: np.ndarray | None = None
+  limit_up_price: np.ndarray | None = None
+  limit_down_price: np.ndarray | None = None
+  price_tick: np.ndarray | None = None
   groups: int | None = None
 
   def __post_init__(self):
@@ -130,6 +136,20 @@ class MarketData:
           raise ValueError(f"{name} length ({len(arr)}) != expected ({total})")
       self.corp_actions = (div, trans, rs, rp)
 
+    for attr in ("volume", "amount", "volatility", "limit_up_price", "limit_down_price"):
+      val = getattr(self, attr)
+      if val is not None:
+        arr = _to_contiguous(val, np.float64)
+        if len(arr) != total:
+          raise ValueError(f"{attr} length ({len(arr)}) != expected ({total})")
+        setattr(self, attr, arr)
+
+    if self.price_tick is not None:
+      pt = _to_contiguous(self.price_tick, np.float64)
+      if len(pt) != self.groups:
+        raise ValueError(f"price_tick length ({len(pt)}) != groups ({self.groups})")
+      self.price_tick = pt
+
   @classmethod
   def from_dict(
     cls,
@@ -172,6 +192,9 @@ class MarketData:
         deal_p = data["open"]
       else:
         raise ValueError("exec_mode='next_open' requires 'raw_open' (or 'open') in data")
+      if "volume" in data:
+        vol = np.asarray(data["volume"], dtype=np.float64)
+        deal_p = np.where(vol > 0.0, np.asarray(deal_p, dtype=np.float64), np.nan)
       lim = data.get("limited_open", data.get("limited")) if check_limit else None
     fw_p = data.get("close")
 
@@ -196,6 +219,12 @@ class MarketData:
       fw_price=fw_p,
       limited=lim,
       corp_actions=corp,
+      volume=data.get("volume"),
+      amount=data.get("amount"),
+      volatility=data.get("volatility"),
+      limit_up_price=data.get("limit_up_price"),
+      limit_down_price=data.get("limit_down_price"),
+      price_tick=data.get("price_tick"),
       groups=groups,
     )
 
@@ -216,6 +245,11 @@ class SimConfig:
   take_profit: float | None = None
   trailing_stop: float | None = None
   max_holding_days: int | None = None
+  max_participation: float | None = None
+  open_participation_factor: float = 0.15
+  impact_coeff: float = 0.0
+  clamp_exec_price: bool = False
+  dividend_tax: bool = False
 
   def __post_init__(self):
     if self.exec_mode == "close":
@@ -289,6 +323,12 @@ class Simulator:
       transfer_shares=trans,
       right_shares=rs,
       right_price=rp,
+      volume=m.volume,
+      amount=m.amount,
+      volatility=m.volatility,
+      limit_up_price=m.limit_up_price,
+      limit_down_price=m.limit_down_price,
+      price_tick=m.price_tick,
       initial_cash=float(c.initial_cash),
       unit=int(c.unit),
       slippage=float(c.slippage),
@@ -301,6 +341,11 @@ class Simulator:
       take_profit=c.take_profit,
       trailing_stop=c.trailing_stop,
       max_holding_days=c.max_holding_days,
+      max_participation=c.max_participation,
+      open_participation_factor=float(c.open_participation_factor),
+      impact_coeff=float(c.impact_coeff),
+      clamp_exec_price=bool(c.clamp_exec_price),
+      dividend_tax=bool(c.dividend_tax),
     )
     return SimResult(
       assets=out_assets,
@@ -353,6 +398,11 @@ class AccountBatch:
       take_profit=c.take_profit,
       trailing_stop=c.trailing_stop,
       max_holding_days=c.max_holding_days,
+      max_participation=c.max_participation,
+      open_participation_factor=float(c.open_participation_factor),
+      impact_coeff=float(c.impact_coeff),
+      clamp_exec_price=bool(c.clamp_exec_price),
+      dividend_tax=bool(c.dividend_tax),
     )
 
   def apply_corporate_actions_bar(self, bar: int) -> None:
@@ -369,6 +419,7 @@ class AccountBatch:
       right_price=rp,
       raw_prices=m.price,
       fw_prices=m.fw_price,
+      ts_all=m.ts,
     )
 
   def step_bar(
@@ -403,6 +454,12 @@ class AccountBatch:
       transfer_shares=trans,
       right_shares=rs,
       right_price=rp,
+      volume=m.volume,
+      amount=m.amount,
+      volatility=m.volatility,
+      limit_up_price=m.limit_up_price,
+      limit_down_price=m.limit_down_price,
+      price_tick=m.price_tick,
     )
 
   def holding_rors(self, bar: int) -> np.ndarray:
@@ -441,11 +498,20 @@ class PortfolioEngine:
     dividend: np.ndarray | None = None,
     transfer_shares: np.ndarray | None = None,
     right_shares: np.ndarray | None = None,
+    exec_mode: str = "next_vwap",
+    max_participation: float | None = None,
+    open_participation_factor: float = 0.15,
+    impact_coeff: float = 0.0,
+    clamp_exec_price: bool = False,
+    dividend_tax: bool = False,
+    rebalance_use_signal_price: bool = False,
+    price_tick: np.ndarray | None = None,
   ):
     mask_b = _to_contiguous(tradable_mask, np.bool_)
     div = _to_contiguous(dividend, np.float64) if dividend is not None else None
     trans = _to_contiguous(transfer_shares, np.float64) if transfer_shares is not None else None
     rs = _to_contiguous(right_shares, np.float64) if right_shares is not None else None
+    pt = _to_contiguous(price_tick, np.float64) if price_tick is not None else None
     self._inner = _PortfolioEngine(
       groups,
       bars,
@@ -458,6 +524,14 @@ class PortfolioEngine:
       dividend=div,
       transfer_shares=trans,
       right_shares=rs,
+      exec_mode=exec_mode,
+      max_participation=max_participation,
+      open_participation_factor=float(open_participation_factor),
+      impact_coeff=float(impact_coeff),
+      clamp_exec_price=bool(clamp_exec_price),
+      dividend_tax=bool(dividend_tax),
+      rebalance_use_signal_price=bool(rebalance_use_signal_price),
+      price_tick=pt,
     )
 
   @property
@@ -467,6 +541,30 @@ class PortfolioEngine:
   @property
   def deducted(self) -> float:
     return self._inner.deducted
+
+  @property
+  def dividend_tax_paid(self) -> float:
+    return self._inner.dividend_tax_paid
+
+  @property
+  def partial_fill_count(self) -> int:
+    return self._inner.partial_fill_count
+
+  @property
+  def clipped_order_value(self) -> float:
+    return self._inner.clipped_order_value
+
+  @property
+  def forfeited_rights_events(self) -> int:
+    return self._inner.forfeited_rights_events
+
+  @property
+  def forfeited_rights_shares(self) -> float:
+    return self._inner.forfeited_rights_shares
+
+  @property
+  def forfeited_rights_loss(self) -> float:
+    return self._inner.forfeited_rights_loss
 
   @property
   def market_value(self) -> float:
@@ -512,9 +610,18 @@ class PortfolioEngine:
     right_price: np.ndarray | None = None,
     raw_prices: np.ndarray | None = None,
     fw_prices: np.ndarray | None = None,
+    *,
+    ts_val: int | None = None,
   ) -> None:
     self._inner.apply_corporate_actions(
-      bar, dividend, transfer_shares, right_shares, right_price, raw_prices, fw_prices
+      bar,
+      dividend,
+      transfer_shares,
+      right_shares,
+      right_price,
+      raw_prices,
+      fw_prices,
+      ts_val=int(ts_val) if ts_val is not None else None,
     )
 
   def update_mark_to_market(
@@ -559,6 +666,11 @@ class PortfolioEngine:
     universe_mask: np.ndarray | None = None,
     raw_prices_all: np.ndarray | None = None,
     fw_prices_all: np.ndarray | None = None,
+    volume_all: np.ndarray | None = None,
+    amount_all: np.ndarray | None = None,
+    volatility_all: np.ndarray | None = None,
+    limit_up_all: np.ndarray | None = None,
+    limit_down_all: np.ndarray | None = None,
   ) -> None:
     self._inner.step_bar(
       bar,
@@ -580,6 +692,11 @@ class PortfolioEngine:
       universe_mask=universe_mask,
       raw_prices_all=raw_prices_all,
       fw_prices_all=fw_prices_all,
+      volume_all=volume_all,
+      amount_all=amount_all,
+      volatility_all=volatility_all,
+      limit_up_all=limit_up_all,
+      limit_down_all=limit_down_all,
     )
 
   def rebalance_step(
@@ -600,6 +717,12 @@ class PortfolioEngine:
     universe_mask: np.ndarray | None = None,
     raw_prices_all: np.ndarray | None = None,
     fw_prices_all: np.ndarray | None = None,
+    ref_prices: np.ndarray | None = None,
+    volume_all: np.ndarray | None = None,
+    amount_all: np.ndarray | None = None,
+    volatility_all: np.ndarray | None = None,
+    limit_up_all: np.ndarray | None = None,
+    limit_down_all: np.ndarray | None = None,
   ) -> None:
     self._inner.rebalance_step(
       bar,
@@ -617,6 +740,12 @@ class PortfolioEngine:
       universe_mask=universe_mask,
       raw_prices_all=raw_prices_all,
       fw_prices_all=fw_prices_all,
+      ref_prices=ref_prices,
+      volume_all=volume_all,
+      amount_all=amount_all,
+      volatility_all=volatility_all,
+      limit_up_all=limit_up_all,
+      limit_down_all=limit_down_all,
     )
 
   def sell_group(

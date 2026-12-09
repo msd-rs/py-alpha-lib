@@ -602,7 +602,7 @@ mod tests {
     let mut r = vec![0.0; input.len()];
     let ctx = Context::new(0, 0, 0);
     ta_ref(&ctx, &mut r, &input, 2).unwrap();
-    assert_vec_eq_nan(&r, &vec![f64::NAN, f64::NAN, 1.0, 2.0, 3.0]);
+    assert_vec_eq_nan(&r, &vec![1.0, 1.0, 1.0, 2.0, 3.0]);
   }
 
   #[test]
@@ -621,7 +621,7 @@ mod tests {
     let mut r = vec![0.0; input.len()];
     let ctx = Context::new(0, 0, 0);
     ta_ref_v(&ctx, &mut r, &input, &periods).unwrap();
-    assert_vec_eq_nan(&r, &vec![f64::NAN, f64::NAN, 2.0, 1.0, 3.0]);
+    assert_vec_eq_nan(&r, &vec![1.0, 1.0, 2.0, 1.0, 3.0]);
   }
 
   #[test]

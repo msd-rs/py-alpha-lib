@@ -643,6 +643,150 @@ where
   out
 }
 
+fn tranche_returns_with_exit_typed<B: Copy + Send + Sync>(
+  groups: usize,
+  bars: usize,
+  bin_id_t: &[B],
+  invalid_sentinel: B,
+  to_usize: impl Fn(B) -> usize + Sync,
+  step_first: &[f64],
+  step_cont: &[f64],
+  exit_mask: &[bool],
+  periods: &[usize],
+  n_buckets: usize,
+  entry_lag: usize,
+) -> Vec<f64>
+where
+  B: PartialEq,
+{
+  let n_per = periods.len();
+  let stride_b = n_buckets + 1;
+  let mut out = vec![f64::NAN; n_per * stride_b * bars];
+  if bars <= entry_lag {
+    return out;
+  }
+
+  let mut next_exit = vec![bars; groups * bars];
+  for g in 0..groups {
+    let off = g * bars;
+    let mut nxt = bars;
+    for u in (0..bars).rev() {
+      if exit_mask[off + u] {
+        nxt = u;
+      }
+      next_exit[off + u] = nxt;
+    }
+  }
+
+  let same_step = std::ptr::eq(step_first.as_ptr(), step_cont.as_ptr());
+
+  for (pi, &p) in periods.iter().enumerate() {
+    let n_sig = bars - entry_lag;
+    let mut max_exit_per_s = vec![0usize; n_sig];
+    for s in 0..n_sig {
+      let e0 = s + entry_lag;
+      let u_nom = e0 + p;
+      let mut mx = e0;
+      let b_row = &bin_id_t[s * groups..(s + 1) * groups];
+      for g in 0..groups {
+        if b_row[g] != invalid_sentinel {
+          let act_e = if u_nom < bars {
+            next_exit[g * bars + u_nom]
+          } else {
+            bars
+          };
+          if act_e > mx {
+            mx = act_e;
+          }
+        }
+      }
+      max_exit_per_s[s] = mx;
+    }
+
+    let out_pi = &mut out[pi * stride_b * bars..(pi + 1) * stride_b * bars];
+    let out_ptr = UnsafeF64Ptr::new(out_pi.as_mut_ptr(), out_pi.len());
+
+    (0..bars)
+      .into_par_iter()
+      .map_init(
+        || {
+          (
+            vec![0.0_f64; stride_b],
+            vec![0u32; stride_b],
+            vec![0.0_f64; n_buckets],
+            vec![0u32; n_buckets],
+          )
+        },
+        |(acc_sum, acc_cnt, sum_b, cnt_b), t| {
+          acc_sum.fill(0.0);
+          acc_cnt.fill(0);
+          let max_s = (t + 1).saturating_sub(entry_lag).min(n_sig);
+          for s in 0..max_s {
+            if t >= max_exit_per_s[s] {
+              continue;
+            }
+            let e0 = s + entry_lag;
+            let u_nom = e0 + p;
+            let use_first = t == e0 && !same_step;
+            let b_row = &bin_id_t[s * groups..(s + 1) * groups];
+            sum_b.fill(0.0);
+            cnt_b.fill(0);
+            for g in 0..groups {
+              let b_raw = b_row[g];
+              if b_raw == invalid_sentinel {
+                continue;
+              }
+              let act_e = if u_nom < bars {
+                next_exit[g * bars + u_nom]
+              } else {
+                bars
+              };
+              if t >= act_e {
+                continue;
+              }
+              let idx = g * bars + t;
+              let rv = if use_first {
+                step_first[idx]
+              } else {
+                step_cont[idx]
+              };
+              if rv.is_finite() {
+                let b = to_usize(b_raw);
+                sum_b[b] += rv;
+                cnt_b[b] += 1;
+              }
+            }
+            let mut mkt_s = 0.0_f64;
+            let mut mkt_n = 0u32;
+            for b in 0..n_buckets {
+              let c = cnt_b[b];
+              if c > 0 {
+                let sb = sum_b[b];
+                acc_sum[b] += sb / (c as f64);
+                acc_cnt[b] += 1;
+                mkt_s += sb;
+                mkt_n += c;
+              }
+            }
+            if mkt_n > 0 {
+              acc_sum[n_buckets] += mkt_s / (mkt_n as f64);
+              acc_cnt[n_buckets] += 1;
+            }
+          }
+          let out_slice = out_ptr.get();
+          for b in 0..stride_b {
+            if acc_cnt[b] > 0 {
+              out_slice[b * bars + t] = acc_sum[b] / (acc_cnt[b] as f64);
+            }
+          }
+        },
+      )
+      .count();
+  }
+
+  out
+}
+
 /// Compute overlapping equal-weight tranche daily returns across all buckets and periods in one pass.
 ///
 /// Output is flattened row-major with logical shape ``(periods.len(), n_buckets + 1, bars)``
@@ -654,6 +798,7 @@ pub fn tranche_returns(
   bars: usize,
   bins: &[f64],
   entry_mask: Option<&[bool]>,
+  exit_mask: Option<&[bool]>,
   step_first: &[f64],
   step_cont: &[f64],
   periods: &[usize],
@@ -677,6 +822,11 @@ pub fn tranche_returns(
   if let Some(em) = entry_mask {
     if em.len() != total {
       return Err(Error::LengthMismatch(em.len(), total));
+    }
+  }
+  if let Some(ex) = exit_mask {
+    if ex.len() != total {
+      return Err(Error::LengthMismatch(ex.len(), total));
     }
   }
 
@@ -709,18 +859,34 @@ pub fn tranche_returns(
         }
       });
 
-    Ok(tranche_returns_typed(
-      groups,
-      bars,
-      &bin_id_t,
-      u8::MAX,
-      |b| b as usize,
-      step_first,
-      step_cont,
-      periods,
-      n_buckets,
-      entry_lag,
-    ))
+    if let Some(ex) = exit_mask {
+      Ok(tranche_returns_with_exit_typed(
+        groups,
+        bars,
+        &bin_id_t,
+        u8::MAX,
+        |b| b as usize,
+        step_first,
+        step_cont,
+        ex,
+        periods,
+        n_buckets,
+        entry_lag,
+      ))
+    } else {
+      Ok(tranche_returns_typed(
+        groups,
+        bars,
+        &bin_id_t,
+        u8::MAX,
+        |b| b as usize,
+        step_first,
+        step_cont,
+        periods,
+        n_buckets,
+        entry_lag,
+      ))
+    }
   } else {
     let mut bin_id_t = vec![u16::MAX; total];
     bin_id_t
@@ -745,18 +911,34 @@ pub fn tranche_returns(
         }
       });
 
-    Ok(tranche_returns_typed(
-      groups,
-      bars,
-      &bin_id_t,
-      u16::MAX,
-      |b| b as usize,
-      step_first,
-      step_cont,
-      periods,
-      n_buckets,
-      entry_lag,
-    ))
+    if let Some(ex) = exit_mask {
+      Ok(tranche_returns_with_exit_typed(
+        groups,
+        bars,
+        &bin_id_t,
+        u16::MAX,
+        |b| b as usize,
+        step_first,
+        step_cont,
+        ex,
+        periods,
+        n_buckets,
+        entry_lag,
+      ))
+    } else {
+      Ok(tranche_returns_typed(
+        groups,
+        bars,
+        &bin_id_t,
+        u16::MAX,
+        |b| b as usize,
+        step_first,
+        step_cont,
+        periods,
+        n_buckets,
+        entry_lag,
+      ))
+    }
   }
 }
 
@@ -1026,7 +1208,7 @@ mod tests {
       0.01, 0.02, 0.03, 0.04, 0.05, //
       0.10, 0.20, 0.30, 0.40, 0.50, //
     ];
-    let res = tranche_returns(2, 5, &bins, None, &step, &step, &[1, 2], 2, 1).unwrap();
+    let res = tranche_returns(2, 5, &bins, None, None, &step, &step, &[1, 2], 2, 1).unwrap();
     // Shape: (2, 3, 5). For period=1:
     // t=0: NaN
     // t=1 (s=0: g0 in b0, g1 in b1): b0=0.02, b1=0.20, mkt=0.11
@@ -1051,5 +1233,25 @@ mod tests {
     // Turnover lag=1: t=1 same (0), t=2 flipped (1), t=3 flipped (1), t=4 flipped (1) -> 3/4 = 0.75
     let turn = bucket_turnover(2, 5, &bins, None, 2, 1).unwrap();
     assert_vec_eq_nan(&turn, &[0.75, 0.75]);
+
+    // Test exit_mask carry-over: with period=1, entry_lag=1, s=0 enters at t=1.
+    // Suppose g0 cannot exit at t=1 (exit_mask[0*5+1] = false), so it carries over until t=2 where exit_mask=true.
+    let mut em_exit = vec![true; 10];
+    em_exit[1] = false; // g0 bar t=1 cannot sell
+    let res_all_true = tranche_returns(2, 5, &bins, None, Some(&[true; 10]), &step, &step, &[1], 2, 1).unwrap();
+    assert_vec_eq_nan(&res_all_true[0..5], &res[0..5]);
+    assert_vec_eq_nan(&res_all_true[5..10], &res[5..10]);
+    let res_hold = tranche_returns(2, 5, &bins, None, Some(&em_exit), &step, &step, &[1], 2, 1).unwrap();
+    // On t=2 for bucket 0: has carried-over cohort(s=0,g0)=0.03 AND new cohort(s=1,g0)=0.03 -> 0.03
+    // On t=2 for bucket 0 with bins flipped so g0 moved to b1 at s=2, let's check t=2:
+    // Actually at s=1, g0 is STILL in b0 (bins[1]=0.0). At s=2, g0 moves to b1!
+    // Block exit at t=3 for g0 (u_nom=3 for cohort s=1 which held g0 in b0 at t=2):
+    // g0 carries over through t=3 and exits at t=4!
+    // On t=3 in b0: carried-over cohort(s=1,g0)=0.04 + new cohort(s=2,g1)=0.40 => avg = 0.22!
+    let mut em_exit2 = vec![true; 10];
+    em_exit2[3] = false;
+    let res_hold2 = tranche_returns(2, 5, &bins, None, Some(&em_exit2), &step, &step, &[1], 2, 1).unwrap();
+    assert!((res_hold2[3] - 0.22).abs() < 1e-12);
+    let _ = res_hold;
   }
 }

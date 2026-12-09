@@ -29,7 +29,9 @@ impl FeeRule {
       return 0.0;
     }
     let commission = value * self.commission_buy;
-    commission.max(self.min_commission_buy) + value * self.tax_buy + self.transaction_fee_buy
+    commission.max(self.min_commission_buy)
+      + value * self.tax_buy
+      + value * self.transaction_fee_buy
   }
 
   #[inline]
@@ -38,7 +40,9 @@ impl FeeRule {
       return 0.0;
     }
     let commission = value * self.commission_sell;
-    commission.max(self.min_commission_sell) + value * self.tax_sell + self.transaction_fee_sell
+    commission.max(self.min_commission_sell)
+      + value * self.tax_sell
+      + value * self.transaction_fee_sell
   }
 }
 
@@ -133,6 +137,11 @@ pub struct SimConfig {
   pub check_limit: bool,
   pub fees: FeeSchedule,
   pub risk: RiskConfig,
+  pub max_participation: Option<f64>,
+  pub open_participation_factor: f64,
+  pub impact_coeff: f64,
+  pub clamp_exec_price: bool,
+  pub dividend_tax: bool,
 }
 
 impl Default for SimConfig {
@@ -147,6 +156,67 @@ impl Default for SimConfig {
       check_limit: true,
       fees: FeeSchedule::default(),
       risk: RiskConfig::default(),
+      max_participation: None,
+      open_participation_factor: 0.15,
+      impact_coeff: 0.0,
+      clamp_exec_price: false,
+      dividend_tax: false,
     }
   }
+}
+
+/// Compute actual execution price with slippage, square-root impact, tick rounding, and limit clamping.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_exec_price(
+  deal_p: f64,
+  is_buy: bool,
+  base_slippage: f64,
+  impact_coeff: f64,
+  order_notional: f64,
+  eff_daily_amt: Option<f64>,
+  vol_sigma: f64,
+  tick: Option<f64>,
+  clamp_exec_price: bool,
+  lim_up: Option<f64>,
+  lim_dn: Option<f64>,
+) -> f64 {
+  if deal_p.is_nan() || deal_p <= 0.0 {
+    return f64::NAN;
+  }
+  let impact = match eff_daily_amt {
+    Some(amt) if impact_coeff > 0.0 && order_notional > 0.0 && amt.is_finite() && amt > 0.0 && vol_sigma > 0.0 => {
+      impact_coeff * vol_sigma * (order_notional / amt).sqrt()
+    }
+    _ => 0.0,
+  };
+  let eff_slip = (base_slippage + impact).clamp(0.0, 0.5);
+  let mut p = if is_buy {
+    deal_p * (1.0 + eff_slip)
+  } else {
+    deal_p * (1.0 - eff_slip)
+  };
+  if let Some(tk) = tick {
+    if tk.is_finite() && tk > 0.0 {
+      let units = if is_buy {
+        ((p / tk) - 1e-9).ceil()
+      } else {
+        ((p / tk) + 1e-9).floor()
+      };
+      p = ((units * tk) * 1e6).round() / 1e6;
+    }
+  }
+  if clamp_exec_price {
+    if let Some(up) = lim_up {
+      if up.is_finite() && up > 0.0 {
+        p = p.min(up);
+      }
+    }
+    if let Some(dn) = lim_dn {
+      if dn.is_finite() && dn > 0.0 {
+        p = p.max(dn);
+      }
+    }
+  }
+  p
 }
