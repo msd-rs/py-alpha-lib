@@ -22,8 +22,8 @@ mod tests {
   fn test_sim_accounts_basic_buy_sell_and_unrounded_prices() {
     let prices = [10.33, 10.33, 10.33, 20.45, 20.45, 10.33];
     let ts = [0i64, 1, 2, 3, 4, 5];
-    let buy_sig = [0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
-    let sell_sig = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0];
+    let buy_sig = [1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+    let sell_sig = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
 
     let market = MarketSlices {
       groups: 1,
@@ -94,7 +94,7 @@ mod tests {
     let trans = [0.0, 0.0, 0.0, 0.0, 1.0];
     let rs = [0.0, 0.0, 0.2, 0.0, 0.0];
     let rp = [0.0, 0.0, 8.0, 0.0, 0.0];
-    let buy_sig = [0.0, 1.0, 1.0, 0.0, 0.0];
+    let buy_sig = [1.0, 1.0, 0.0, 0.0, 0.0];
     let sell_sig = [0.0; 5];
 
     let market = MarketSlices {
@@ -196,6 +196,62 @@ mod tests {
     // Signal at bar 2 sold at bar 3 open (20.0 -> 20000 cash)
     assert!((snap.cash[0] - 20_000.0).abs() < 1e-9);
     assert_eq!(snap.shares[0], 0.0);
+  }
+
+  #[test]
+  fn test_sim_accounts_next_vwap_and_suspended_nan() {
+    let ts = [0i64, 1, 2, 3, 4];
+    let deal_p = [10.0, 10.0, 10.5, f64::NAN, 12.0];
+    let close_p = [10.0, 11.0, 11.0, f64::NAN, 12.5];
+    // Signal at bar 1 buys at bar 2 VWAP=10.5; signal at bar 2 tries bar 3 (NaN -> skipped);
+    // signal at bar 3 sells at bar 4 VWAP=12.0.
+    let buy_sig = [0.0, 1.0, 1.0, 0.0, 0.0];
+    let sell_sig = [0.0, 0.0, 0.0, 1.0, 0.0];
+
+    let market = MarketSlices {
+      groups: 1,
+      bars: 5,
+      ts: &ts,
+      price: &close_p,
+      deal_price: &deal_p,
+      fw_price: None,
+      limited: None,
+      dividend: None,
+      transfer_shares: None,
+      right_shares: None,
+      right_price: None,
+    };
+    let mut cfg = SimConfig::default();
+    cfg.initial_cash = 10_500.0;
+    assert_eq!(cfg.exec_mode, ExecMode::NextVwap);
+
+    let mut out_assets = vec![0.0; 5];
+    let mut out_ror = vec![0.0; 5];
+    let mut out_ror_hold = vec![0.0; 5];
+    let mut out_actions = vec![0; 5];
+    let mut out_action_shares = vec![0.0; 5];
+
+    let (trades, snap) = sim_accounts(
+      &market,
+      &cfg,
+      &buy_sig,
+      &sell_sig,
+      &mut out_assets,
+      &mut out_ror,
+      &mut out_ror_hold,
+      &mut out_actions,
+      &mut out_action_shares,
+    )
+    .unwrap();
+
+    assert_eq!(out_actions[2], ACTION_BUY);
+    assert_eq!(out_actions[3], ACTION_KEEP); // suspended bar skipped cleanly
+    assert_eq!(out_actions[4], ACTION_SELL);
+    assert!((out_assets[2] - 11_000.0).abs() < 1e-9);
+    assert!((out_assets[3] - 11_000.0).abs() < 1e-9); // mark preserved on NaN bar
+    assert!((snap.cash[0] - 12_000.0).abs() < 1e-9);
+    assert_eq!(snap.shares[0], 0.0);
+    assert_eq!(trades.len(), 2);
   }
 
   #[test]
@@ -353,7 +409,7 @@ mod tests {
     let trans = [0.0, 0.0, 0.2, 0.0, 0.0];
     let rs = [0.0, 0.0, 0.0, 0.25, 0.2];
     let rp = [0.0, 0.0, 0.0, 0.0, 5.0];
-    let buy_sig = [0.0, 0.5, 0.0, 0.0, 0.0];
+    let buy_sig = [0.5, 0.0, 0.0, 0.0, 0.0];
     let sell_sig = [0.0; 5];
 
     let market = MarketSlices {

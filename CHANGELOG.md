@@ -1,5 +1,10 @@
 # ChangeLog
 
+## [0.5.6] - 2026-12-09
+
+- Add match method 'next_vwap'  and remove 'close', set 'next_vwap' as default
+
+
 ## [0.5.5] - 2026-12-02
 
 - Add a controlled memory pool that can be use improve large factors compute performance, eg, 5000(symbols)x2000(bars)x20(factors)

@@ -10,12 +10,13 @@ from alpha.sim import AccountBatch, MarketData, PortfolioEngine, SimConfig, Simu
 def test_simulator_basic_and_bool_signals():
   prices = np.array([10.33, 10.33, 10.33, 20.45, 20.45, 10.33])
   ts = np.arange(6, dtype=np.int64)
-  buy = np.array([False, True, True, False, False, True])
-  sell = np.array([False, False, False, True, True, False])
+  buy = np.array([True, True, False, False, True, False])
+  sell = np.array([False, False, True, True, False, False])
 
   with al.Context(groups=1):
     md = MarketData(ts=ts, price=prices)
     cfg = SimConfig(initial_cash=1500.0, start_bar=1)
+    assert cfg.exec_mode == "next_vwap"
     res = Simulator(md, cfg).run(buy, sell)
 
   assert res.actions.tolist() == [0, 1, 5, 2, 6, 1]
@@ -23,6 +24,34 @@ def test_simulator_basic_and_bool_signals():
   assert res.final_state["shares"][0] == 200.0
   assert np.isclose(res.final_state["cash"][0], 446.0)
   assert len(res.trades["bar"]) == 3
+
+
+def test_simulator_next_vwap_suspended_and_reject_close():
+  ts = np.arange(5, dtype=np.int64)
+  close_p = np.array([10.0, 11.0, 11.0, np.nan, 12.5])
+  vwap_p = np.array([10.0, 10.0, 10.5, np.nan, 12.0])
+  buy = np.array([False, True, True, False, False])
+  sell = np.array([False, False, False, True, False])
+
+  md = MarketData.from_dict(
+    {"ts": ts, "price": close_p, "raw_vwap": vwap_p},
+    groups=1,
+    exec_mode="next_vwap",
+  )
+  res = Simulator(md, SimConfig(initial_cash=10_500.0)).run(buy, sell)
+  assert res.actions.tolist() == [0, 0, 1, 0, 2]
+  assert np.isclose(res.assets[2], 11_000.0)
+  assert np.isclose(res.assets[3], 11_000.0)
+  assert np.isclose(res.final_state["cash"][0], 12_000.0)
+
+  with pytest.raises(ValueError, match="removed"):
+    MarketData.from_dict({"ts": ts, "price": close_p}, groups=1, exec_mode="close")
+  with pytest.raises(ValueError, match="removed"):
+    Simulator(md, SimConfig(exec_mode="close")).run(buy, sell)
+  with pytest.raises(ValueError, match="raw_vwap"):
+    MarketData.from_dict({"ts": ts, "price": close_p}, groups=1, exec_mode="next_vwap")
+  with pytest.raises(ValueError, match="raw_open"):
+    MarketData.from_dict({"ts": ts, "price": close_p}, groups=1, exec_mode="next_open")
 
 
 def test_simulator_corporate_actions_and_next_open():
@@ -74,7 +103,7 @@ def test_account_batch_step_by_step():
   out_act = np.zeros(5, dtype=np.int32)
   out_sh = np.zeros(5, dtype=np.float64)
 
-  buy[1] = 1.0
+  buy[0] = 1.0
   batch.step_bar(
     1, buy, sell,
     out_assets=out_assets, out_ror=out_ror, out_ror_hold=out_rh,

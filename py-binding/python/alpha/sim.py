@@ -136,18 +136,44 @@ class MarketData:
     data: dict[str, np.ndarray],
     *,
     groups: int | None = None,
-    exec_mode: str = "close",
+    exec_mode: str = "next_vwap",
     check_limit: bool = True,
   ) -> "MarketData":
     """Build MarketData directly from a DataProvider-style dict."""
     if "ts" not in data or "price" not in data:
       raise ValueError("data must contain 'ts' and 'price'")
-    if exec_mode == "next_open":
-      deal_p = data.get("raw_open", data.get("open", data["price"]))
+    if exec_mode == "close":
+      raise ValueError(
+        "exec_mode='close' has been removed to prevent same-bar lookahead bias; "
+        "use 'next_vwap' or 'next_open'"
+      )
+    if exec_mode not in ("next_vwap", "next_open"):
+      raise ValueError(
+        f"unsupported exec_mode: '{exec_mode}', expected 'next_vwap' or 'next_open'"
+      )
+
+    if exec_mode == "next_vwap":
+      if "raw_vwap" in data:
+        deal_p = data["raw_vwap"]
+      elif "amount" in data and "volume" in data:
+        vol = np.asarray(data["volume"], dtype=np.float64)
+        amt = np.asarray(data["amount"], dtype=np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+          deal_p = np.where(vol > 0.0, amt / vol, np.nan)
+      else:
+        raise ValueError(
+          "exec_mode='next_vwap' requires 'raw_vwap' (or both 'amount' and 'volume') in data"
+        )
+      lim = data.get("limited_vwap", data.get("limited")) if check_limit else None
     else:
-      deal_p = data["price"]
+      if "raw_open" in data:
+        deal_p = data["raw_open"]
+      elif "open" in data:
+        deal_p = data["open"]
+      else:
+        raise ValueError("exec_mode='next_open' requires 'raw_open' (or 'open') in data")
+      lim = data.get("limited_open", data.get("limited")) if check_limit else None
     fw_p = data.get("close")
-    lim = data.get("limited") if check_limit else None
 
     corp_keys = ("dividend", "transfer_shares", "right_shares", "right_price")
     if all(k in data for k in corp_keys):
@@ -181,7 +207,7 @@ class SimConfig:
   initial_cash: float = 100_000.0
   unit: int = 100
   slippage: float = 0.0
-  exec_mode: str = "close"
+  exec_mode: str = "next_vwap"
   warmup_bars: int = 0
   start_bar: int = 1
   check_limit: bool = True
@@ -190,6 +216,17 @@ class SimConfig:
   take_profit: float | None = None
   trailing_stop: float | None = None
   max_holding_days: int | None = None
+
+  def __post_init__(self):
+    if self.exec_mode == "close":
+      raise ValueError(
+        "exec_mode='close' has been removed to prevent same-bar lookahead bias; "
+        "use 'next_vwap' or 'next_open'"
+      )
+    if self.exec_mode not in ("next_vwap", "next_open"):
+      raise ValueError(
+        f"unsupported exec_mode: '{self.exec_mode}', expected 'next_vwap' or 'next_open'"
+      )
 
 
 @dataclass

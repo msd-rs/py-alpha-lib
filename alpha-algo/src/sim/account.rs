@@ -5,8 +5,8 @@ use rayon::prelude::*;
 
 use crate::algo::Error;
 use crate::sim::config::{
-  ACTION_BUY, ACTION_BUY_NO_CASH, ACTION_KEEP, ACTION_SELL, ACTION_SELL_NO_HOLD, ExecMode,
-  FeeRule, RiskConfig, SimConfig,
+  ACTION_BUY, ACTION_BUY_NO_CASH, ACTION_KEEP, ACTION_SELL, ACTION_SELL_NO_HOLD, FeeRule,
+  RiskConfig, SimConfig,
 };
 use crate::sim::market::MarketSlices;
 
@@ -459,17 +459,14 @@ impl AccountState {
       || cfg.risk.max_holding_days.is_some();
 
     let mut eff_sell_p = sell_p;
-    if allow_trade && has_risk && cfg.exec_mode == ExecMode::Close {
-      if self.check_risk(raw_p, &cfg.risk) {
-        eff_sell_p = eff_sell_p.max(1.0);
-      }
-    } else if allow_trade && self.pending_risk_sell {
+    if allow_trade && self.pending_risk_sell {
       eff_sell_p = eff_sell_p.max(1.0);
       self.pending_risk_sell = false;
     }
 
-    let can_sell = allow_trade && eff_sell_p > 0.0 && (!cfg.check_limit || lim != -1);
-    let can_buy = allow_trade && buy_p > 0.0 && (!cfg.check_limit || lim != 1);
+    let valid_deal = is_valid_price(deal_p);
+    let can_sell = allow_trade && valid_deal && eff_sell_p > 0.0 && (!cfg.check_limit || lim != -1);
+    let can_buy = allow_trade && valid_deal && buy_p > 0.0 && (!cfg.check_limit || lim != 1);
 
     let fee_rule = cfg.fees.get(ts_val);
     let mut last_action = ACTION_KEEP;
@@ -550,8 +547,8 @@ impl AccountState {
       self.raw_mark_price = raw_p;
     }
 
-    // Ensure mark-to-market uses closing price when executed at next_open
-    if cfg.exec_mode == ExecMode::NextOpen && self.shares > 0.0 && is_valid_price(raw_p) {
+    // Ensure mark-to-market uses closing price after intraday execution (next_vwap / next_open)
+    if self.shares > 0.0 && is_valid_price(raw_p) {
       self.raw_mark_price = raw_p;
     }
 
@@ -579,7 +576,7 @@ impl AccountState {
       } else if self.peak_price == 0.0 {
         self.peak_price = self.effective_mark_price();
       }
-      if has_risk && cfg.exec_mode == ExecMode::NextOpen && t >= cfg.warmup_bars {
+      if has_risk && t >= cfg.warmup_bars {
         if self.check_risk(raw_p, &cfg.risk) {
           self.pending_risk_sell = true;
         }

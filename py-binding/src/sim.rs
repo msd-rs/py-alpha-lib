@@ -12,10 +12,13 @@ use pyo3::types::PyDict;
 
 fn parse_exec_mode(mode: &str) -> PyResult<ExecMode> {
   match mode {
-    "close" => Ok(ExecMode::Close),
+    "next_vwap" => Ok(ExecMode::NextVwap),
     "next_open" => Ok(ExecMode::NextOpen),
+    "close" => Err(PyValueError::new_err(
+      "exec_mode='close' has been removed to prevent same-bar lookahead bias; use 'next_vwap' or 'next_open'",
+    )),
     _ => Err(PyValueError::new_err(format!(
-      "unsupported exec_mode: '{mode}', expected 'close' or 'next_open'"
+      "unsupported exec_mode: '{mode}', expected 'next_vwap' or 'next_open'"
     ))),
   }
 }
@@ -158,7 +161,7 @@ fn build_sim_config(
   slippage = 0.0,
   warmup_bars = 0,
   start_bar = 1,
-  exec_mode = "close",
+  exec_mode = "next_vwap",
   check_limit = true,
   fees = None,
   stop_loss = None,
@@ -272,7 +275,7 @@ impl PyAccountBatch {
     slippage = 0.0,
     warmup_bars = 0,
     start_bar = 1,
-    exec_mode = "close",
+    exec_mode = "next_vwap",
     check_limit = true,
     fees = None,
     stop_loss = None,

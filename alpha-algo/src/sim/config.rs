@@ -98,15 +98,14 @@ impl FeeSchedule {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecMode {
-  Close,
+  NextVwap,
   NextOpen,
 }
 
 impl ExecMode {
   pub fn signal_lag(&self) -> usize {
     match self {
-      ExecMode::Close => 0,
-      ExecMode::NextOpen => 1,
+      ExecMode::NextVwap | ExecMode::NextOpen => 1,
     }
   }
 }
@@ -144,7 +143,7 @@ impl Default for SimConfig {
       slippage: 0.0,
       warmup_bars: 0,
       start_bar: 1,
-      exec_mode: ExecMode::Close,
+      exec_mode: ExecMode::NextVwap,
       check_limit: true,
       fees: FeeSchedule::default(),
       risk: RiskConfig::default(),
